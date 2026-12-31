@@ -3,6 +3,7 @@ import contextlib
 import copy
 import datetime
 import gc
+import http.client
 import io
 import json
 import math
@@ -212,9 +213,9 @@ class GuardTest(unittest.TestCase):
                 made.append(urllib.error.HTTPError(url, code, "x", {}, io.BytesIO(b"x")))
                 raise made[-1]
 
-            with self.assertRaisesRegex(bs.SnapshotError, f"HTTP {code}$"):
+            with self.assertRaisesRegex(bs.SnapshotError, f"HTTP {code} \\("):
                 bs.call(bs.STOCK, KEY, {}, get, wait=0)
-            self.assertEqual(len(made), 1 if code == 403 else 3)
+            self.assertEqual(len(made), 1 if code == 403 else bs.TRIES)
             self.assertTrue(all(e.fp.closed for e in made))
 
     def test_real_http_error_leaves_no_key_in_process_log(self):
@@ -232,6 +233,40 @@ class GuardTest(unittest.TestCase):
         self.assertNotIn("SECRET", r.stdout + r.stderr)
         self.assertNotIn("serviceKey", r.stdout + r.stderr)
 
+    def test_dropped_connection_is_retried(self):
+        """연결 끊김·시간 초과·5xx를 겪어도 이어서 받고, 기다리는 시간은 1→2→4→8초로 는다."""
+        ok = Api()
+        bad = [http.client.RemoteDisconnected("x"), urllib.error.URLError("x"), TimeoutError(), "503"]
+        now, slept = [0.0], []
+
+        def sleep(s):
+            slept.append(round(s, 2))
+            now[0] += s
+
+        def get(url):
+            if not bad:
+                return ok(url)
+            exc = bad.pop(0)
+            raise urllib.error.HTTPError(url, 503, "x", {}, io.BytesIO(b"")) if exc == "503" else exc
+
+        with mock.patch.object(bs, "PACE", bs.Pace(lambda: now[0], sleep)):
+            rows, total = bs.call(bs.STOCK, KEY, {"basDt": "20261230", "numOfRows": 10, "pageNo": 1}, get)
+            self.assertEqual((len(rows), slept), (10, [1, 2, 4, 8]))
+            bs.call(bs.STOCK, KEY, {"basDt": "20261230", "numOfRows": 10, "pageNo": 1}, get)
+            self.assertEqual(slept[4:], [bs.REQUEST_GAP])
+
+    def test_one_failure_makes_every_worker_wait(self):
+        now, slept = [0.0], []
+
+        def sleep(s):
+            slept.append(round(s, 2))
+            now[0] += s
+        pace = bs.Pace(lambda: now[0], sleep)
+        pace.turn(0.15)
+        pace.hold(8)
+        pace.turn(0.15)
+        self.assertEqual(slept, [8])
+
     def test_failure_writes_nothing(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"DATA_GO_KR_KEY": ""}), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -245,6 +280,7 @@ class GuardTest(unittest.TestCase):
         self.assertNotIn("pull_request", text)
         self.assertEqual(text.count("secrets."), 1)
         self.assertIn("path: site\n", text)
+        self.assertIn("if: always() && hashFiles('.cache/prices/*.gz') != ''", text)
         self.assertTrue(all(re.search(r"@[0-9a-f]{40} ", line) for line in text.splitlines() if "uses:" in line))
 
 

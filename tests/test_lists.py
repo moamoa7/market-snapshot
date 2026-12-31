@@ -148,6 +148,13 @@ class HistoryTest(unittest.TestCase):
             self.assertLess(fetched, 40)
             self.assertFalse(os.path.exists(os.path.join(d, "20200101.json.gz")))
 
+    def test_time_budget_keeps_what_was_received(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.calls = []
+            with self.assertRaisesRegex(lists.ListError, "이어받습니다"):
+                lists.load_history(DAYS[:30], self.fetch(), d, clock=lambda: len(self.calls) * 300.0)
+            self.assertTrue(9 <= len(os.listdir(d)) <= 13)
+
     def test_thin_day_stops(self):
         self.calls = []
         with self.assertRaisesRegex(lists.ListError, "1종목뿐"):

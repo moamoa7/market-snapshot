@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -29,6 +30,8 @@ MARKETS = {"KOSPI": "코스피", "KOSDAQ": "코스닥"}
 KINDS = ("value", "up", "turnover")
 TOP_N = 50
 PAGE_ROWS = 1000
+REQUEST_GAP = 0.15                              # 요청 시작 사이 최소 간격(초, 동시에 받는 작업 전체 기준)
+TRIES = 6                                       # 1→2→4→8→16초 쉬며 다시 시도한다
 MIN_ROWS = {"KOSPI": 700, "KOSDAQ": 1200}      # 이보다 적으면 덜 받은 것으로 보고 멈춘다
 MIN_INDEX_DAYS = 200                            # 52주 고점·RSI에 필요한 거래일
 LOOKBACK_DATES = 5                              # 지수가 먼저 올라오고 주식이 늦은 날을 위해 거슬러 볼 날 수
@@ -63,15 +66,40 @@ def _get(url):
         return r.read().decode("utf-8", "replace")
 
 
-def call(path, key, params, get=_get, tries=3, wait=5):
-    """한 쪽을 받아 (행 목록, 전체 건수)를 준다."""
+class Pace:
+    """동시에 받는 작업들이 함께 지키는 요청 간격. 한 요청이 실패하면 나머지도 같이 쉰다."""
+
+    def __init__(self, clock=time.monotonic, sleep=time.sleep):
+        self.lock, self.next, self.clock, self.sleep = threading.Lock(), 0.0, clock, sleep
+
+    def turn(self, gap):
+        while True:
+            with self.lock:
+                now = self.clock()
+                if now >= self.next:
+                    self.next = now + gap
+                    return
+                left = self.next - now
+            self.sleep(left)
+
+    def hold(self, seconds):
+        with self.lock:
+            self.next = max(self.next, self.clock() + seconds)
+
+
+PACE = Pace()
+
+
+def call(path, key, params, get=_get, tries=TRIES, wait=1):
+    """한 쪽을 받아 (행 목록, 전체 건수)를 준다. wait는 재시도 대기의 배수다(테스트는 0)."""
     # 포털은 키를 '인코딩'·'디코딩' 두 모양으로 준다. 어느 쪽을 넣어도 한 번만 인코딩되게 한다.
     key = urllib.parse.unquote(key.strip()) if "%" in key else key.strip()
     url = BASE + path + "?" + urllib.parse.urlencode({"serviceKey": key, "resultType": "json", **params})
     reason = ""
     for n in range(tries):
         if n:
-            time.sleep(wait * n)
+            PACE.hold(wait * 2 ** (n - 1))
+        PACE.turn(REQUEST_GAP if wait else 0)
         try:
             text = get(url)
         except urllib.error.HTTPError as exc:
@@ -100,7 +128,7 @@ def call(path, key, params, get=_get, tries=3, wait=5):
         rows = items.get("item") if isinstance(items, dict) else items
         rows = [rows] if isinstance(rows, dict) else list(rows or [])
         return rows, int(body.get("totalCount") or 0)
-    raise SnapshotError(f"{path.split('/')[-1]} 조회 실패: {reason}")
+    raise SnapshotError(f"{path.split('/')[-1]} 조회 실패: {reason} ({n + 1}번 시도)")
 
 
 def fetch_all(path, key, params, get=_get, **kw):
@@ -219,7 +247,7 @@ def build(key, now=None, get=_get, cache=None, log=lambda text: None, **kw):
         if len(mine) < MIN_ROWS[m]:
             raise SnapshotError(f"{m} 종목이 {len(mine)}개뿐입니다(덜 받은 것으로 봅니다).")
         markets[m] = {"index": index_state(index[m], basis), "breadth": breadth(mine), "rankings": rankings(mine)}
-    history, fetched = lists.load_history(days, lambda d: rows if d == basis else fetch_stocks(key, d, get, **kw), cache, sum(MIN_ROWS.values()))
+    history, fetched = lists.load_history(days, lambda d: rows if d == basis else fetch_stocks(key, d, get, **kw), cache, sum(MIN_ROWS.values()), log)
     log(f"일별 시세 {len(days)}일: 새로 받음 {fetched}일, 저장본 {len(days) - fetched}일")
     pool = [r for r in rows if rankable(r)]
     for m in MARKETS:

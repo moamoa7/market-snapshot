@@ -11,7 +11,7 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 40   # 첫 실행만 약 52주치(780번 안팎)를 받아 오래 걸린다
+    timeout-minutes: 60   # 첫 실행만 약 52주치(780번 안팎)를 받아 오래 걸린다
     permissions:
       contents: read
     steps:

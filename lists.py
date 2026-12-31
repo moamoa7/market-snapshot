@@ -10,10 +10,12 @@ import gzip
 import json
 import os
 import re
+import time
 
 HISTORY_DAYS = 260           # 약 52주
 REFRESH_DAYS = 3             # 최근 며칠은 나중에 고쳐졌을 수 있어 저장본이 있어도 다시 받는다
-WORKERS = 4
+WORKERS = 2
+TIME_BUDGET = 45 * 60        # 초. 작업 제한(60분)에 강제로 끊기기 전에 스스로 멈춰 받은 만큼 저장하게 한다
 CACHE_VERSION = 1
 
 PERIODS = {"1w": 5, "1mo": 20}
@@ -67,11 +69,11 @@ def _write_day(folder, date, rows):
     os.replace(path + ".tmp", path)
 
 
-def load_history(dates, fetch, folder=None, min_rows=0):
+def load_history(dates, fetch, folder=None, min_rows=0, log=lambda text: None, clock=time.monotonic):
     """거래일 목록(오래된 것부터) → ({종목코드: [Bar]}, 새로 받은 날 수). 하루라도 못 받으면 멈춘다.
 
     fetch(날짜)는 그날 전 종목을 준다. 받은 날은 바로 저장해, 중간에 멈춰도 다음 실행이 이어받는다."""
-    days = {}
+    days, deadline = {}, clock() + TIME_BUDGET
     if folder:
         os.makedirs(folder, exist_ok=True)
         for name in os.listdir(folder):
@@ -83,6 +85,8 @@ def load_history(dates, fetch, folder=None, min_rows=0):
                 days[d] = rows
 
     def one(date):
+        if clock() > deadline:
+            raise ListError("시간이 다 돼 멈췄습니다. 받은 날은 저장되니 다시 실행하면 이어받습니다.")
         rows = _pack(fetch(date))
         if len(rows) < max(min_rows, 1):
             raise ListError(f"{date} 시세가 {len(rows)}종목뿐입니다(덜 받은 것으로 봅니다).")
@@ -91,11 +95,19 @@ def load_history(dates, fetch, folder=None, min_rows=0):
         return date, rows
 
     todo = [d for d in dates if d not in days]
+    log(f"일별 시세 받기 시작: 저장본 {len(days)}일, 받을 날 {len(todo)}일")
+    got = 0
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS)
     try:
         for done in concurrent.futures.as_completed([ex.submit(one, d) for d in todo]):
             date, rows = done.result()
             days[date] = rows
+            got += 1
+            if got % 20 == 0:
+                log(f"일별 시세 {got}/{len(todo)}일 받음")
+    except Exception:
+        log(f"일별 시세 {got}/{len(todo)}일까지 받고 멈춤(받은 날은 저장됨, 다음 실행이 이어받음)")
+        raise
     finally:
         ex.shutdown(wait=True, cancel_futures=True)
     bars = collections.defaultdict(list)
