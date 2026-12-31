@@ -3,7 +3,7 @@
 금융위원회 공공데이터로 만든 국내 주식 순위·조건 목록과 시장 폭을 하루 한 번 JSON으로 배포합니다. 기준일 종가이며 실시간 시세가 아닙니다.
 
 - 자료: `https://<계정>.github.io/<저장소>/latest.json` / 미리보기: 같은 주소의 첫 화면
-- 갱신: 평일 14:07(KST). 금융위 자료가 다음 영업일 13시 이후에 올라오므로 보통 직전 거래일 종가입니다.
+- 갱신: 평일 14:07(KST), 늦게 올라오는 날을 위해 16:07·19:07에 한 번 더 확인. 금융위 자료가 다음 영업일 13시 이후에 올라오므로 보통 직전 거래일 종가입니다.
 
 ## 출처
 
@@ -30,28 +30,50 @@
 
 금융위 시세는 수정주가가 아니다. 전일 종가로 직접 계산한 등락률과 자료의 등락률(`fltRt`)을 비교해, 계산에 쓰는 구간(정배열 60일, 기준봉 40일, 낙폭 260일, 기간 순위 5·20일)에서 찾는다. `fltRt`가 거래소의 조정 기준가로 계산된다는 전제이며, 전제가 틀려도 하루 ±30.5%를 넘는 변화는 걸린다.
 
-- 차이 10%p 이상이거나 하루 변화가 ±30.5%를 넘으면 목록에서 뺀다. 이름은 Actions 로그에 남는다
+- 차이 10%p 이상이거나 하루 변화가 ±30.5%를 넘으면 목록에서 뺀다. 이름은 서버 로그에 남는다
 - 차이 0.5%p 이상 10%p 미만이면 `adjusted: true`로 표시만 한다(이동평균·고점이 그만큼 어긋날 수 있음)
 - 후보의 20%를 넘게 빠지면 자료나 전제가 잘못된 것으로 보고 배포하지 않는다
 
 ### 지난 시세 보관
 
-약 52주치 일별 시세를 GitHub Actions 캐시(`.cache/prices`)에 두고 매일 최근 3일만 다시 받는다. 첫 실행과 캐시가 사라진 뒤에는 780번 안팎(개발계정 하루 한도 10,000번)을 부른다. 연결이 끊기거나 5xx가 오면 1→2→4→8→16초 쉬며 6번까지 시도하고, 요청은 0.15초 이상 띄워 동시에 2개까지만 보낸다. 45분이 지나면 스스로 멈춘다. 중간에 멈추면 받은 만큼 저장하고 다음 실행이 이어받는다. 하루라도 비면 배포하지 않는다.
+약 52주치 일별 시세를 서버의 `/var/lib/market-snapshot/prices`에 두고 매번 최근 3일만 다시 받는다. 첫 실행은 780번 안팎(개발계정 하루 한도 10,000번)을 부른다. 연결이 끊기거나 5xx가 오면 1→2→4→8→16초 쉬며 6번까지 시도하고, 요청은 0.15초 이상 띄워 동시에 2개까지만 보낸다. 45분이 지나면 스스로 멈춘다. 중간에 멈춰도 받은 만큼 남아 다음 실행이 이어받는다. 하루라도 비면 올리지 않는다.
 
 회전율 = 거래량 / 상장주식수. 거래량·거래대금은 한국거래소 거래만 포함합니다. 정리매매처럼 가격제한폭이 없는 종목도 자료에 표시가 없어 상승 순위에 나올 수 있습니다.
 
-## 처음 설정
+## 구조
 
-1. 공공데이터포털에서 위 두 API를 활용신청합니다(자동 승인).
-2. 저장소 Settings > Pages > Source를 **GitHub Actions**로 바꿉니다.
-3. Settings > Secrets and variables > Actions에 `DATA_GO_KR_KEY`로 일반 인증키를 넣습니다(인코딩·디코딩 어느 쪽이든 됩니다).
-4. Actions > 스냅샷 배포 > Run workflow로 한 번 돌립니다.
+1. **서울 서버**(`server/`): 금융위 API로 `latest.json`을 만들고, 자료가 바뀌었을 때만 이 저장소의 `data/latest.json` 하나를 커밋해 올린다.
+2. **GitHub Actions**: 올라온 파일을 `--check`로 다시 검사하고 Pages에 배포만 한다. 금융위 API를 부르지 않고 비밀값도 쓰지 않는다.
+
+GitHub 서버에서 직접 받던 방식은 2026-12-31에 바꿨다. 금융위 API가 실행마다 되다 말다 했다(같은 날 성공 1번, 도중 끊김 1번, 첫 호출부터 무응답 1번). 서울 서버에서는 연결이 안정적이었다.
+
+## 서버 설치
+
+공공데이터포털에서 위 두 API를 활용신청하고, 저장소 Settings > Pages > Source를 **GitHub Actions**로 둔 뒤 서버에서 실행한다(systemd, Python 3.9 이상).
+
+```bash
+git clone https://github.com/moamoa7/market-snapshot ~/market-snapshot   # 이미 있으면 git pull
+cd ~/market-snapshot && sudo bash server/install.sh
+```
+
+안내에 나온 공개키를 Settings > Deploy keys에 **Allow write access**로 넣고, 한 번 돌려 본 다음 예약을 켠다.
+
+```bash
+sudo systemctl start market-snapshot; journalctl -u market-snapshot -n 15 --no-pager -o cat
+sudo systemctl enable --now market-snapshot.timer
+```
+
+- 코드 갱신: `git pull` 뒤 `sudo bash server/install.sh`를 다시 실행한다(키와 받은 자료는 유지). 서버는 GitHub의 코드를 저절로 가져와 실행하지 않는다.
+- 키 바꾸기: `sudo rm /etc/market-snapshot/env` 뒤 `install.sh`를 다시 실행한다.
+- 끄기: `sudo systemctl disable --now market-snapshot.timer`
 
 ## 안전 규칙
 
 - 금융위 API 말고 다른 자료를 읽지 않습니다. 증권사·포털 시세, 계좌, 관심종목, 신호 기록을 이 저장소에 넣지 않습니다.
-- 키는 GitHub Secrets에만 두고 만들기 단계에서만 씁니다. 로그와 오류 문구에 키와 요청 주소를 남기지 않습니다.
-- `check()`가 허용한 항목 말고 하나라도 더 있거나 값이 이상하면 배포하지 않습니다. 그러면 직전 정상 파일이 그대로 남습니다.
-- 공개 저장소는 60일 동안 활동이 없으면 GitHub가 예약 실행을 끌 수 있습니다. 기준일이 멈췄다면 Actions 화면에서 다시 켭니다.
+- 서버 작업은 전용 계정 `market-snapshot`으로 돌고 `/home`을 볼 수 없다(`ProtectHome`). 같은 서버의 `stock-analyzer`, 계좌, 토스·키움 키, `signal_log`를 읽지 못한다. 메모리는 400MB까지만 쓴다.
+- 금융위 키는 서버의 `/etc/market-snapshot/env`(root만 읽음)에만 둔다. git을 부르기 전에 환경에서 지우고, 로그와 오류 문구에 키와 요청 주소를 남기지 않는다.
+- 배포 키는 이 저장소에만 쓸 수 있다. 다만 쓰기 권한이라 새어 나가면 이 저장소의 코드와 공개 자료를 바꿀 수 있으므로, 의심되면 Deploy keys에서 바로 지운다.
+- `check()`가 허용한 항목 말고 하나라도 더 있거나 값이 이상하면 배포하지 않습니다. 서버와 GitHub에서 두 번 검사하며, 걸리면 직전 정상 화면이 그대로 남습니다.
+- 기준일이 멈췄다면 서버에서 `journalctl -u market-snapshot -n 30 -o cat`을 본다. 올리기가 됐는데 화면이 그대로면 Actions 화면을 본다.
 
 공유 앱에서 읽는 예시는 `client/public_snapshot.py`에 있습니다. 테스트: `python3 -m unittest discover -s tests`

@@ -30,6 +30,7 @@ MARKETS = {"KOSPI": "코스피", "KOSDAQ": "코스닥"}
 KINDS = ("value", "up", "turnover")
 TOP_N = 50
 PAGE_ROWS = 1000
+MAX_BYTES = 1_000_000                           # client/public_snapshot.py가 읽는 한도와 같다
 REQUEST_GAP = 0.15                              # 요청 시작 사이 최소 간격(초, 동시에 받는 작업 전체 기준)
 TRIES = 6                                       # 1→2→4→8→16초 쉬며 다시 시도한다
 MIN_ROWS = {"KOSPI": 700, "KOSDAQ": 1200}      # 이보다 적으면 덜 받은 것으로 보고 멈춘다
@@ -311,16 +312,42 @@ def check(snap):
     lists.check_lists(snap["lists"])
 
 
+def read_checked(path):
+    """파일로 받은 스냅샷을 읽어 검사한다(배포 직전·올리기 직전)."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read(MAX_BYTES + 1)
+    if len(text.encode()) > MAX_BYTES:
+        raise SnapshotError("파일이 너무 큽니다.")
+
+    def bad(name):
+        raise SnapshotError(f"숫자가 아닌 값이 있습니다({name}).")
+    snap = json.loads(text, parse_constant=bad)
+    try:
+        check(snap)
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise SnapshotError(f"형식이 다릅니다({type(exc).__name__}).") from None
+    return snap
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
+    ap.add_argument("--check", metavar="파일", help="만들지 않고 이미 만든 파일만 검사한다(인증키 불필요)")
     ap.add_argument("--out", default="site/latest.json")
     ap.add_argument("--cache", help="일별 시세를 저장해 두고 다시 쓸 폴더")
     args = ap.parse_args(argv)
+    if args.check:
+        try:
+            snap = read_checked(args.check)
+        except (OSError, ValueError, SnapshotError, lists.ListError) as exc:
+            print(f"검사 실패(배포하지 않음): {exc}", file=sys.stderr)
+            return 1
+        print(f"검사 통과: 기준일 {snap['basis_date']}")
+        return 0
     # 경고 문구에는 요청 주소가 들어갈 수 있다. 만들기 단계에서는 어떤 경고도 로그에 찍지 않는다.
     warnings.showwarning = lambda *a, **k: None
     key = os.environ.get("DATA_GO_KR_KEY", "")
     if not key.strip():
-        print("중단: DATA_GO_KR_KEY가 없습니다. 저장소 Settings > Secrets에 넣어 주세요.", file=sys.stderr)
+        print("중단: DATA_GO_KR_KEY가 없습니다.", file=sys.stderr)
         return 1
     try:
         snap = build(key, cache=args.cache, log=print)

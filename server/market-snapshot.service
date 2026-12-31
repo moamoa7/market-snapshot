@@ -1,0 +1,37 @@
+[Unit]
+Description=금융위 공개 스냅샷 만들어 GitHub에 올리기
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=market-snapshot
+Group=market-snapshot
+EnvironmentFile=/etc/market-snapshot/env
+Environment=HOME=/var/lib/market-snapshot PYTHONDONTWRITEBYTECODE=1 LANG=C.UTF-8
+Environment="GIT_SSH_COMMAND=ssh -i /var/lib/market-snapshot/ssh/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/opt/market-snapshot/server/known_hosts"
+ExecStart=/usr/bin/python3 /opt/market-snapshot/server/publish.py
+StateDirectory=market-snapshot
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=70min
+
+# 앱보다 뒤로 밀리고, 메모리를 많이 쓰면 이 작업만 멈춘다
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=400M
+
+# 이 작업이 볼 수 있는 것은 자기 폴더와 코드뿐이다. /home(stock-analyzer·계좌·키·signal_log)은 아예 보이지 않는다
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes

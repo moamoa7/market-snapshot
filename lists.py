@@ -4,10 +4,12 @@
 전일 종가로 계산한 등락률과 거래소가 발표한 등락률을 비교해 찾아낸다(adjust_level).
 상태를 보여 주는 목록일 뿐 저점 판정이나 매수 신호가 아니다.
 """
+import array
 import collections
 import concurrent.futures
 import gzip
 import json
+import math
 import os
 import re
 import time
@@ -69,11 +71,32 @@ def _write_day(folder, date, rows):
     os.replace(path + ".tmp", path)
 
 
+class History:
+    """날짜별 숫자 배열. 전 종목을 봉 객체로 펼치면 400MB 가까이 써서, 종목을 볼 때만 그 종목 봉을 만든다."""
+
+    def __init__(self):
+        self.days = {}
+
+    def add(self, date, rows):
+        self.days[date] = ({r[0]: n for n, r in enumerate(rows)},
+                           array.array("d", [math.nan if v is None else v for r in rows for v in r[1:]]))
+
+    def get(self, code, default=None):
+        out = []
+        for date in sorted(self.days):
+            index, values = self.days[date]
+            n = index.get(code)
+            if n is not None:
+                row = values[n * 7:n * 7 + 7].tolist()
+                out.append(Bar(date, *row[:6], None if math.isnan(row[6]) else row[6]))
+        return out or default
+
+
 def load_history(dates, fetch, folder=None, min_rows=0, log=lambda text: None, clock=time.monotonic):
-    """거래일 목록(오래된 것부터) → ({종목코드: [Bar]}, 새로 받은 날 수). 하루라도 못 받으면 멈춘다.
+    """거래일 목록(오래된 것부터) → (History, 새로 받은 날 수). 하루라도 못 받으면 멈춘다.
 
     fetch(날짜)는 그날 전 종목을 준다. 받은 날은 바로 저장해, 중간에 멈춰도 다음 실행이 이어받는다."""
-    days, deadline = {}, clock() + TIME_BUDGET
+    history, deadline = History(), clock() + TIME_BUDGET
     if folder:
         os.makedirs(folder, exist_ok=True)
         for name in os.listdir(folder):
@@ -82,7 +105,7 @@ def load_history(dates, fetch, folder=None, min_rows=0, log=lambda text: None, c
         for d in dates[:-REFRESH_DAYS]:
             rows = _read_day(folder, d, min_rows)
             if rows:
-                days[d] = rows
+                history.add(d, rows)
 
     def one(date):
         if clock() > deadline:
@@ -94,14 +117,14 @@ def load_history(dates, fetch, folder=None, min_rows=0, log=lambda text: None, c
             _write_day(folder, date, rows)
         return date, rows
 
-    todo = [d for d in dates if d not in days]
-    log(f"일별 시세 받기 시작: 저장본 {len(days)}일, 받을 날 {len(todo)}일")
+    todo = [d for d in dates if d not in history.days]
+    log(f"일별 시세 받기 시작: 저장본 {len(dates) - len(todo)}일, 받을 날 {len(todo)}일")
     got = 0
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS)
     try:
         for done in concurrent.futures.as_completed([ex.submit(one, d) for d in todo]):
-            date, rows = done.result()
-            days[date] = rows
+            history.add(*done.result())
+            done._result = None          # 완료된 작업이 원본 행을 계속 쥐고 있지 않게 한다
             got += 1
             if got % 20 == 0:
                 log(f"일별 시세 {got}/{len(todo)}일 받음")
@@ -110,11 +133,7 @@ def load_history(dates, fetch, folder=None, min_rows=0, log=lambda text: None, c
         raise
     finally:
         ex.shutdown(wait=True, cancel_futures=True)
-    bars = collections.defaultdict(list)
-    for d in dates:
-        for code, *rest in days[d]:
-            bars[code].append(Bar(d, *rest))
-    return dict(bars), len(todo)
+    return history, len(todo)
 
 
 # ---------------------------------------------------------------- 가격 조정(액면분할 등) 찾기

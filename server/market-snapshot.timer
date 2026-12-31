@@ -1,0 +1,11 @@
+[Unit]
+Description=금융위 공개 스냅샷 예약(평일 14:07, 늦게 올라오는 날을 위해 16:07·19:07 한 번 더)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 14:07:00 Asia/Seoul
+OnCalendar=Mon..Fri *-*-* 16:07:00 Asia/Seoul
+OnCalendar=Mon..Fri *-*-* 19:07:00 Asia/Seoul
+Persistent=true
+
+[Install]
+WantedBy=timers.target

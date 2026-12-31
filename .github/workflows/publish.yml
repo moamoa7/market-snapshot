@@ -1,7 +1,9 @@
 name: 스냅샷 배포
+# 금융위 API는 부르지 않는다. 서울 서버가 올린 data/latest.json을 검사해 Pages에 배포만 한다.
 on:
-  schedule:
-    - cron: "7 5 * * 1-5"   # 평일 14:07 KST. 금융위 자료는 다음 영업일 13시 이후에 올라온다
+  push:
+    branches: [main]
+    paths: [data/latest.json, site/index.html]
   workflow_dispatch:
 permissions: {}
 concurrency:
@@ -11,7 +13,7 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 60   # 첫 실행만 약 52주치(780번 안팎)를 받아 오래 걸린다
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -20,22 +22,10 @@ jobs:
           persist-credentials: false
       - name: 테스트
         run: python3 -m unittest discover -s tests
-      - name: 일별 시세 저장본 가져오기
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .cache/prices
-          key: prices-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: prices-v1-
-      - name: 스냅샷 만들기
-        env:
-          DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
-        run: python3 build_snapshot.py --out site/latest.json --cache .cache/prices
-      - name: 일별 시세 저장
-        if: always() && hashFiles('.cache/prices/*.gz') != ''   # 중간에 멈춰도 받은 만큼 남긴다
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .cache/prices
-          key: prices-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: 올라온 자료 검사
+        run: |
+          python3 build_snapshot.py --check data/latest.json
+          cp data/latest.json site/latest.json
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site

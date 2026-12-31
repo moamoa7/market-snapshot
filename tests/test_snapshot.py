@@ -274,13 +274,13 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(bs.main(["--out", path]), 1)
             self.assertFalse(os.path.exists(path))
 
-    def test_workflow_is_locked_down(self):
+    def test_workflow_only_checks_and_deploys(self):
         with open(os.path.join(ROOT, ".github/workflows/publish.yml"), encoding="utf-8") as f:
             text = f.read()
-        self.assertNotIn("pull_request", text)
-        self.assertEqual(text.count("secrets."), 1)
+        for word in ("pull_request", "secrets.", "schedule", "self-hosted", "DATA_GO_KR_KEY"):
+            self.assertNotIn(word, text)
         self.assertIn("path: site\n", text)
-        self.assertIn("if: always() && hashFiles('.cache/prices/*.gz') != ''", text)
+        self.assertIn("build_snapshot.py --check data/latest.json", text)
         self.assertTrue(all(re.search(r"@[0-9a-f]{40} ", line) for line in text.splitlines() if "uses:" in line))
 
 

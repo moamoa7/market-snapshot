@@ -143,7 +143,7 @@ class HistoryTest(unittest.TestCase):
                     f.write(data)
             self.calls = []
             history, fetched = lists.load_history(days, self.fetch(), d)
-            self.assertEqual(len(history["000010"]), 40)
+            self.assertEqual(len(history.get("000010")), 40)
             self.assertIn(days[0], self.calls)
             self.assertLess(fetched, 40)
             self.assertFalse(os.path.exists(os.path.join(d, "20200101.json.gz")))
