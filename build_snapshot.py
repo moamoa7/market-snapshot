@@ -4,7 +4,7 @@
   15094808 금융위원회_주식시세정보 / 15094807 금융위원회_지수시세정보
 인증키는 환경변수 DATA_GO_KR_KEY로만 받고, 주소와 키는 로그·오류 문구에 남기지 않는다.
 
-사용법: DATA_GO_KR_KEY=... python build_snapshot.py --out site/latest.json
+사용법: DATA_GO_KR_KEY=... python build_snapshot.py --out site/latest.json --cache .cache/prices
 """
 import argparse
 import datetime
@@ -17,6 +17,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
+
+import lists
 
 SCHEMA = 1
 BASE = "https://apis.data.go.kr/1160100/"
@@ -45,6 +47,8 @@ SOURCE = {
 }
 NOTICE = ("기준일 정규장 종가이며 실시간 시세가 아닙니다. 다음 영업일 오후에 갱신됩니다. "
           "거래량·거래대금은 한국거래소 거래만 포함합니다. 투자 권유가 아닌 참고 자료입니다.")
+PRICE_NOTE = ("금융위 시세는 수정주가가 아닙니다. 계산 구간에 액면분할·감자처럼 큰 가격 조정이 의심되는 종목은 정배열·기준봉·낙폭·기간 상승에서 빼고, "
+              "권리락처럼 작은 조정이 의심되는 종목은 '가격 조정'으로 표시합니다.")
 
 
 class SnapshotError(RuntimeError):
@@ -138,7 +142,8 @@ def fetch_stocks(key, date, get=_get, **kw):
         if str(r.get("basDt")) != date or r.get("mrktCtg") not in MARKETS or not re.fullmatch(r"[0-9A-Z]{6}", code) or not close:
             continue
         rows.append({"code": code, "name": str(r.get("itmsNm") or code).strip(), "market": r["mrktCtg"], "close": close,
-                     "change_pct": num(r.get("fltRt")) or 0.0, "volume": num(r.get("trqu")) or 0.0,
+                     "open": num(r.get("mkp")) or 0.0, "high": num(r.get("hipr")) or 0.0, "low": num(r.get("lopr")) or 0.0,
+                     "change_pct": num(r.get("fltRt")) or 0.0, "official_pct": num(r.get("fltRt")), "volume": num(r.get("trqu")) or 0.0,
                      "value": num(r.get("trPrc")) or 0.0, "shares": num(r.get("lstgStCnt")) or 0.0, "cap": num(r.get("mrktTotAmt")) or 0.0})
     return rows
 
@@ -195,7 +200,7 @@ def breadth(rows):
             "down": sum(r["change_pct"] < 0 for r in live), "no_trade": len(rows) - len(live), "total": len(rows)}
 
 
-def build(key, now=None, get=_get, **kw):
+def build(key, now=None, get=_get, cache=None, log=lambda text: None, **kw):
     now = now or datetime.datetime.now(KST)
     index = {m: fetch_index(key, name, now.date(), get, **kw) for m, name in MARKETS.items()}
     dates = sorted({d["date"] for d in index["KOSPI"]} & {d["date"] for d in index["KOSDAQ"]}, reverse=True)[:LOOKBACK_DATES]
@@ -205,14 +210,27 @@ def build(key, now=None, get=_get, **kw):
             break
     else:
         raise SnapshotError("최근 거래일의 주식 시세가 없습니다.")
+    days = [d["date"] for d in index["KOSPI"] if d["date"] <= basis][-lists.HISTORY_DAYS:]
+    if len(days) < lists.HISTORY_DAYS:
+        raise SnapshotError(f"거래일이 {len(days)}일뿐입니다.")
     markets = {}
     for m in MARKETS:
         mine = [r for r in rows if r["market"] == m]
         if len(mine) < MIN_ROWS[m]:
             raise SnapshotError(f"{m} 종목이 {len(mine)}개뿐입니다(덜 받은 것으로 봅니다).")
         markets[m] = {"index": index_state(index[m], basis), "breadth": breadth(mine), "rankings": rankings(mine)}
+    history, fetched = lists.load_history(days, lambda d: rows if d == basis else fetch_stocks(key, d, get, **kw), cache, sum(MIN_ROWS.values()))
+    log(f"일별 시세 {len(days)}일: 새로 받음 {fetched}일, 저장본 {len(days) - fetched}일")
+    pool = [r for r in rows if rankable(r)]
+    for m in MARKETS:
+        mine = [r for r in pool if r["market"] == m]
+        markets[m].update(leaders=lists.leaders(mine, history), periods=lists.period_rankings(mine, history, days, TOP_N))
+    combined, excluded = lists.market_lists(pool, history, basis, rsi14)
+    for kind, names in excluded.items():
+        log(f"{kind}: {len(combined[kind]['items'])}종목, 가격 조정 의심 제외 {len(names)}종목 {', '.join(names[:30])}")
     snap = {"schema": SCHEMA, "basis_date": iso(basis), "generated_at": now.astimezone(KST).isoformat(timespec="seconds"),
-            "source": SOURCE, "notice": NOTICE, "markets": markets}
+            "source": SOURCE, "notice": NOTICE, "price_note": PRICE_NOTE,
+            "markets": markets, "lists": combined}
     check(snap)
     return snap
 
@@ -221,8 +239,8 @@ def build(key, now=None, get=_get, **kw):
 
 ITEM = {"code": str, "name": str, "close": int, "change_pct": float, "value_won": int, "turnover_pct": float, "cap_won": int}
 SHAPE = {
-    "": {"schema", "basis_date", "generated_at", "source", "notice", "markets"},
-    "market": {"index", "breadth", "rankings"},
+    "": {"schema", "basis_date", "generated_at", "source", "notice", "price_note", "markets", "lists"},
+    "market": {"index", "breadth", "rankings", "leaders", "periods"},
     "index": {"close", "change_pct", "high", "high_date", "drawdown_pct", "rsi14"},
     "breadth": {"up", "flat", "down", "no_trade", "total"},
 }
@@ -236,7 +254,7 @@ def _keys(obj, want, where):
 def check(snap):
     """허용한 항목만, 말이 되는 값으로 들어 있는지 본다. 하나라도 어긋나면 배포하지 않는다."""
     _keys(snap, SHAPE[""], "")
-    if snap["schema"] != SCHEMA or snap["source"] != SOURCE or snap["notice"] != NOTICE:
+    if snap["schema"] != SCHEMA or snap["source"] != SOURCE or snap["notice"] != NOTICE or snap["price_note"] != PRICE_NOTE:
         raise SnapshotError("출처·안내 문구가 바뀌었습니다.")
     if not re.fullmatch(r"\d{4}-\d\d-\d\d", snap["basis_date"]) or snap["basis_date"] > snap["generated_at"][:10]:
         raise SnapshotError("기준일이 이상합니다.")
@@ -261,11 +279,14 @@ def check(snap):
                     raise SnapshotError(f"{m}.{kind} 값 형식이 이상합니다.")
             if [it[sort_key] for it in items] != sorted((it[sort_key] for it in items), reverse=True):
                 raise SnapshotError(f"{m}.{kind} 순서가 이상합니다.")
+        lists.check_market(m, data, TOP_N)
+    lists.check_lists(snap["lists"])
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="site/latest.json")
+    ap.add_argument("--cache", help="일별 시세를 저장해 두고 다시 쓸 폴더")
     args = ap.parse_args(argv)
     # 경고 문구에는 요청 주소가 들어갈 수 있다. 만들기 단계에서는 어떤 경고도 로그에 찍지 않는다.
     warnings.showwarning = lambda *a, **k: None
@@ -274,8 +295,8 @@ def main(argv=None):
         print("중단: DATA_GO_KR_KEY가 없습니다. 저장소 Settings > Secrets에 넣어 주세요.", file=sys.stderr)
         return 1
     try:
-        snap = build(key)
-    except SnapshotError as exc:
+        snap = build(key, cache=args.cache, log=print)
+    except (SnapshotError, lists.ListError) as exc:
         print(f"중단(배포하지 않음): {exc}", file=sys.stderr)
         return 1
     except Exception as exc:                     # 역추적에는 키가 섞일 수 있어 종류만 남긴다

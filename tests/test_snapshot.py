@@ -5,6 +5,7 @@ import datetime
 import gc
 import io
 import json
+import math
 import os
 import re
 import subprocess
@@ -19,10 +20,18 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "client")]
 import build_snapshot as bs  # noqa: E402
+import lists  # noqa: E402
 import public_snapshot as ps  # noqa: E402
 
 NOW = datetime.datetime(2027, 1, 4, 14, 7, tzinfo=bs.KST)
 KEY = "abc+/=SECRETKEY=="
+MIN_ROWS = {"KOSPI": 60, "KOSDAQ": 70}          # 빠르게 돌도록 종목 수를 줄인 시장으로 확인한다
+
+
+def setUpModule():
+    p = mock.patch.dict(bs.MIN_ROWS, MIN_ROWS)
+    p.start()
+    unittest.addModuleCleanup(p.stop)
 
 
 def dates(n, last=datetime.date(2026, 12, 30)):
@@ -41,7 +50,7 @@ def stock(i, market, **kw):
 
 
 def stocks():
-    rows = [stock(i, "KOSPI") for i in range(800)] + [stock(i, "KOSDAQ") for i in range(1000, 2300)]
+    rows = [stock(i, "KOSPI") for i in range(120)] + [stock(i, "KOSDAQ") for i in range(1000, 1130)]
     rows += [stock(3000, "KOSPI", srtnCd="A000995", itmsNm="가우", trPrc=str(10 ** 15)),
              stock(3001, "KOSPI", itmsNm="나스팩1호", trPrc=str(10 ** 15)),
              stock(3002, "KOSPI", srtnCd="A777770", itmsNm="1등", trPrc=str(10 ** 14), fltRt="29.9"),
@@ -54,6 +63,20 @@ class Api:
 
     def __init__(self, rows=None, stock_from="20261230", wrap=True):
         self.rows, self.stock_from, self.wrap, self.urls = stocks() if rows is None else rows, stock_from, wrap, []
+        self.days = dates(300)
+
+    def past(self, r, date):
+        """기준일 자료에서 지난 날짜의 자료를 만든다(기준일 종가·등락률과 이어지는 물결 모양 가격)."""
+        back = len(self.days) - 1 - self.days.index(date)
+        if not back:
+            return {"mkp": r["clpr"], "hipr": r["clpr"], "lopr": r["clpr"], **r}
+        seed = int(str(r["srtnCd"])[-6:]) // 10
+
+        def close(k):
+            top = float(r["clpr"])
+            return top if k == 0 else round(top / (1 + float(r["fltRt"]) / 100) * (1 - 0.2 * math.sin((k - 1) / (9 + seed % 13))), 1)
+        c, p = close(back), close(back + 1)
+        return {**r, "clpr": str(c), "fltRt": str(round((c / p - 1) * 100, 2)), "mkp": str(p), "hipr": str(max(c, p)), "lopr": str(min(c, p))}
 
     def __call__(self, url):
         self.urls.append(url)
@@ -64,7 +87,7 @@ class Api:
             rows = [{"idxNm": q["idxNm"], "basDt": d, "clpr": 5000 + n % 7, "hipr": 9000 if n == 100 else 5010, "fltRt": -1.16}
                     for n, d in enumerate(days)]
         else:
-            rows = [{**r, "basDt": q["basDt"]} for r in self.rows] if q["basDt"] <= self.stock_from else []
+            rows = [{**self.past(r, q["basDt"]), "basDt": q["basDt"]} for r in self.rows] if q["basDt"] <= self.stock_from else []
         size, page = int(q["numOfRows"]), int(q["pageNo"])
         body = {"header": {"resultCode": "00", "resultMsg": "NORMAL SERVICE."},
                 "body": {"totalCount": len(rows), "items": {"item": rows[(page - 1) * size:page * size]}}}
@@ -88,8 +111,8 @@ class BuildTest(unittest.TestCase):
     def test_breadth_and_index(self):
         m = self.snap["markets"]["KOSPI"]
         b = m["breadth"]
-        self.assertEqual((b["total"], b["no_trade"]), (804, 1))
-        self.assertEqual(b["up"] + b["flat"] + b["down"], 803)
+        self.assertEqual((b["total"], b["no_trade"]), (124, 1))
+        self.assertEqual(b["up"] + b["flat"] + b["down"], 123)
         self.assertEqual(m["index"]["high"], 9000)
         self.assertEqual(m["index"]["drawdown_pct"], round((m["index"]["close"] / 9000 - 1) * 100, 1))
 
@@ -102,17 +125,38 @@ class BuildTest(unittest.TestCase):
 
     def test_only_government_api_is_called(self):
         self.assertTrue(all(u.startswith("https://apis.data.go.kr/1160100/") for u in self.api.urls))
-        self.assertLess(len(self.api.urls), 10)
+        self.assertLess(len(self.api.urls), 270)
 
     def test_stock_later_than_index_steps_back(self):
         self.assertEqual(bs.build(KEY, NOW, Api(stock_from="20261229"), wait=0)["basis_date"], "2026-12-29")
+
+    def test_second_stage_lists(self):
+        m = self.snap["markets"]["KOSPI"]
+        self.assertEqual(m["leaders"][0]["code"], "777770")
+        week = m["periods"]["1w"]
+        self.assertEqual(week["value"][0]["value_won"], 5 * 10 ** 14)
+        self.assertEqual(len(week["value"]), 50)
+        self.assertIn("액면분할", self.snap["price_note"])
+        self.assertEqual(self.snap["lists"]["drawdown"]["candidates"], 200)
+        self.assertTrue(self.snap["lists"]["aligned"]["items"])
+        self.assertEqual({x["market"] for x in self.snap["lists"]["aligned"]["items"]}, {"KOSPI", "KOSDAQ"})
+
+    def test_saved_days_are_reused(self):
+        with tempfile.TemporaryDirectory() as d:
+            first, again = Api(), Api()
+            one = bs.build(KEY, NOW, first, cache=d, wait=0)
+            self.assertEqual(len(os.listdir(d)), lists.HISTORY_DAYS)
+            two = bs.build(KEY, NOW, again, cache=d, wait=0)
+            self.assertEqual(one, two)
+            self.assertEqual(one, self.snap)
+            self.assertLess(len(again.urls), 8)
 
     def test_unwrapped_answer_and_encoded_key(self):
         self.assertEqual(bs.build(urllib.parse.quote(KEY, safe=""), NOW, Api(wrap=False), wait=0), self.snap)
 
     def test_partial_market_stops(self):
         with self.assertRaisesRegex(bs.SnapshotError, "KOSDAQ 종목이"):
-            bs.build(KEY, NOW, Api(stocks()[:1200]), wait=0)
+            bs.build(KEY, NOW, Api(stocks()[:150]), wait=0)
 
     def test_rsi(self):
         self.assertEqual(bs.rsi14(list(range(20))), 100.0)
@@ -129,10 +173,14 @@ class GuardTest(unittest.TestCase):
         for change in (lambda s: s.update(account="1"), lambda s: item(s).update(signal=1), lambda s: item(s).update(close="1000"),
                        lambda s: s["markets"]["KOSPI"]["breadth"].update(up=1), lambda s: s["source"].update(attribution=""),
                        lambda s: s["markets"]["KOSPI"]["rankings"]["value"].reverse(), lambda s: s["markets"].pop("KOSDAQ"),
-                       lambda s: s.update(basis_date="2027-01-05")):
+                       lambda s: s.update(basis_date="2027-01-05"), lambda s: s.update(price_note=""),
+                       lambda s: s["lists"].update(signal={}), lambda s: s["lists"]["aligned"]["items"][0].update(memo="x"),
+                       lambda s: s["lists"]["aligned"]["items"][0].update(group="매수"), lambda s: s["lists"]["drawdown"].update(candidates=0),
+                       lambda s: s["markets"]["KOSPI"]["periods"]["1w"]["value"].reverse(),
+                       lambda s: s["markets"]["KOSPI"]["leaders"][0].update(change_pct=float("nan"))):
             bad = copy.deepcopy(self.snap)
             change(bad)
-            with self.assertRaises(bs.SnapshotError):
+            with self.assertRaises((bs.SnapshotError, lists.ListError)):
                 bs.check(bad)
 
     def test_key_never_leaks(self):
@@ -148,7 +196,7 @@ class GuardTest(unittest.TestCase):
             real = bs.build
             self.addCleanup(setattr, warnings, "showwarning", warnings.showwarning)
             with mock.patch.dict(os.environ, {"DATA_GO_KR_KEY": KEY}), contextlib.redirect_stderr(out), contextlib.redirect_stdout(out), \
-                    mock.patch.object(bs, "build", lambda key: real(key, NOW, get, wait=0)):
+                    mock.patch.object(bs, "build", lambda key, **kw: real(key, NOW, get, wait=0)):
                 self.assertEqual(bs.main(["--out", os.devnull]), 1)
                 gc.collect()
             self.assertNotIn("SECRET", out.getvalue())
@@ -196,6 +244,7 @@ class GuardTest(unittest.TestCase):
             text = f.read()
         self.assertNotIn("pull_request", text)
         self.assertEqual(text.count("secrets."), 1)
+        self.assertIn("path: site\n", text)
         self.assertTrue(all(re.search(r"@[0-9a-f]{40} ", line) for line in text.splitlines() if "uses:" in line))
 
 

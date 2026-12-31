@@ -4,7 +4,7 @@
     data, state = load_snapshot("https://<계정>.github.io/market-snapshot/latest.json")
 
 state: "fresh"(방금 읽음·캐시), "stale"(읽기 실패라 마지막 정상본), "none"(보여줄 것이 없음, data=None).
-화면에는 data["basis_date"]와 data["source"]["attribution"], data["notice"]를 꼭 함께 보인다.
+화면에는 data["price_note"](2단계 목록을 보일 때), data["basis_date"]와 data["source"]["attribution"], data["notice"]를 꼭 함께 보인다.
 종목명 등 글자는 HTML로 넣을 때 이스케이프한다.
 """
 import json

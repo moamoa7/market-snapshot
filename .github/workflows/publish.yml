@@ -11,7 +11,7 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40   # 첫 실행만 약 52주치(780번 안팎)를 받아 오래 걸린다
     permissions:
       contents: read
     steps:
@@ -20,10 +20,22 @@ jobs:
           persist-credentials: false
       - name: 테스트
         run: python3 -m unittest discover -s tests
+      - name: 일별 시세 저장본 가져오기
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/prices
+          key: prices-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: prices-v1-
       - name: 스냅샷 만들기
         env:
           DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
-        run: python3 build_snapshot.py --out site/latest.json
+        run: python3 build_snapshot.py --out site/latest.json --cache .cache/prices
+      - name: 일별 시세 저장
+        if: always() && hashFiles('.cache/prices/*.gz') != ''   # 중간에 멈춰도 받은 만큼 남긴다
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/prices
+          key: prices-v1-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site
