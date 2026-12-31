@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 
 SCHEMA = 1
 BASE = "https://apis.data.go.kr/1160100/"
@@ -70,8 +71,11 @@ def call(path, key, params, get=_get, tries=3, wait=5):
         try:
             text = get(url)
         except urllib.error.HTTPError as exc:
-            reason = f"HTTP {exc.code}"
-            if exc.code in (401, 403):
+            # 닫지 않으면 Python 3.14가 정리하면서 주소(키 포함)를 ResourceWarning으로 찍는다.
+            status = exc.code
+            exc.close()
+            reason = f"HTTP {status}"
+            if status in (401, 403):
                 break
             continue
         except Exception as exc:                 # 예외 문구에는 주소(키)가 들어갈 수 있어 종류만 남긴다
@@ -263,6 +267,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="site/latest.json")
     args = ap.parse_args(argv)
+    # 경고 문구에는 요청 주소가 들어갈 수 있다. 만들기 단계에서는 어떤 경고도 로그에 찍지 않는다.
+    warnings.showwarning = lambda *a, **k: None
     key = os.environ.get("DATA_GO_KR_KEY", "")
     if not key.strip():
         print("중단: DATA_GO_KR_KEY가 없습니다. 저장소 Settings > Secrets에 넣어 주세요.", file=sys.stderr)

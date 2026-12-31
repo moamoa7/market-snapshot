@@ -2,15 +2,18 @@
 import contextlib
 import copy
 import datetime
+import gc
 import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
 import urllib.error
 import urllib.parse
+import warnings
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -143,12 +146,43 @@ class GuardTest(unittest.TestCase):
         for get in answers:
             out = io.StringIO()
             real = bs.build
+            self.addCleanup(setattr, warnings, "showwarning", warnings.showwarning)
             with mock.patch.dict(os.environ, {"DATA_GO_KR_KEY": KEY}), contextlib.redirect_stderr(out), contextlib.redirect_stdout(out), \
                     mock.patch.object(bs, "build", lambda key: real(key, NOW, get, wait=0)):
                 self.assertEqual(bs.main(["--out", os.devnull]), 1)
+                gc.collect()
             self.assertNotIn("SECRET", out.getvalue())
             self.assertIn("배포하지 않음", out.getvalue())
         self.assertRegex(out.getvalue(), "응답 형식 오류")
+
+    def test_http_error_is_closed(self):
+        """경고 숨김에 기대지 않고, 오류 응답 자체가 닫히는지 본다(Python 3.14 ResourceWarning)."""
+        for code in (403, 500):
+            made = []
+
+            def get(url):
+                made.append(urllib.error.HTTPError(url, code, "x", {}, io.BytesIO(b"x")))
+                raise made[-1]
+
+            with self.assertRaisesRegex(bs.SnapshotError, f"HTTP {code}$"):
+                bs.call(bs.STOCK, KEY, {}, get, wait=0)
+            self.assertEqual(len(made), 1 if code == 403 else 3)
+            self.assertTrue(all(e.fp.closed for e in made))
+
+    def test_real_http_error_leaves_no_key_in_process_log(self):
+        """실제 urllib로 403을 받은 별도 프로세스의 출력 전체에 키가 없는지, 모든 경고를 켜고 본다."""
+        code = ("import http.server, threading, sys; sys.path.insert(0, sys.argv[1]); import build_snapshot as bs\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "    def do_GET(self): self.send_error(403)\n"
+                "    def log_message(self, *a): pass\n"
+                "s = http.server.HTTPServer(('127.0.0.1', 0), H); threading.Thread(target=s.serve_forever, daemon=True).start()\n"
+                "bs.BASE = f'http://127.0.0.1:{s.server_port}/'; sys.exit(bs.main(['--out', '/dev/null']))\n")
+        env = {**os.environ, "DATA_GO_KR_KEY": KEY, "no_proxy": "*"}
+        r = subprocess.run([sys.executable, "-W", "always", "-X", "dev", "-c", code, ROOT], capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("HTTP 403", r.stderr)
+        self.assertNotIn("SECRET", r.stdout + r.stderr)
+        self.assertNotIn("serviceKey", r.stdout + r.stderr)
 
     def test_failure_writes_nothing(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"DATA_GO_KR_KEY": ""}), \
