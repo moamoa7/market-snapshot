@@ -22,6 +22,7 @@
   - `aligned`: 거래대금 상위 500 중 `kind` 정배열(5>10>20>60일선)·`pre_aligned` 정배열 직전(5>60>20일선), 종가가 20일선 위. `group`은 pullback 눌림 구간 / trend 추세 유지 / overheat 과열(20일선 +10% 초과) / broken 이탈
   - `ref_candle`: 거래대금 상위 500(리츠 제외) 중 최근 20거래일에 양봉·+15%↑·거래대금 500억↑·거래량 직전 20일 평균 5배↑ 봉이 나온 종목. `status`는 breakout 돌파 / sideways 대기 / pullback 눌림 / broken 이탈
   - `drawdown`: 시총 상위 200 중 52주 고점 대비 -30% 이하 또는 RSI 30 이하. 코스피 대비 5·10·15%p는 화면에서 거른다. 저점 판정이 아니다
+- `adjustments`: 52주 안에 기준가가 바뀐 날(`code, date, ratio, change_pct`). 수정주가가 아닌 다른 일봉을 맞출 때 `date` 전 가격에 `ratio`를 곱한다. `change_pct`는 그날 공식 등락률
 - `price_note`: 가격 조정 안내
 
 2단계 항목은 모두 더해진 것이라 `schema`는 1 그대로이고, 1단계만 읽던 앱은 고치지 않아도 됩니다.

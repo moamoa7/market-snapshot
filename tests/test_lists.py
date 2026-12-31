@@ -58,6 +58,17 @@ class AdjustTest(unittest.TestCase):
         self.check([1000, 5000], {1: 0.0}, lists.FIXED, 5000)               # 5대1 병합
         self.check([100, 129, 91, 100], None, lists.NONE, 100)
 
+    def test_adjustment_list(self):
+        r = row()
+        out = lists.adjustments([r], {r["code"]: bars([788000, 179200, 90000, 1], {1: 13.71, 2: 0.45, 3: None})})
+        self.assertEqual([x["change_pct"] for x in out], [13.71, 0.45])
+        self.assertAlmostEqual(out[0]["ratio"], 0.2, places=4)
+        self.assertAlmostEqual(out[1]["ratio"], 0.5, places=3)
+        lists.check_adjustments(out, "2026-12-31")
+        for bad in ({"ratio": 1}, {"ratio": 0.0001}, {"date": "2027-01-01"}, {"code": "x"}, {"memo": 1}):
+            with self.assertRaises(lists.ListError):
+                lists.check_adjustments([{**out[0], **bad}], "2026-12-31")
+
     def test_halt_days_before_relisting(self):
         got = self.check([1000, 1000, 1000, 210], {3: 5.0}, lists.FIXED, 200)
         self.assertEqual([round(b.close) for b in got], [200, 200, 200, 210])

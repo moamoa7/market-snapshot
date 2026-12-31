@@ -258,9 +258,11 @@ def build(key, now=None, get=_get, cache=None, log=lambda text: None, **kw):
     for kind, (fixed, excluded) in names.items():
         log(f"{kind}: {len(combined[kind]['items'])}종목, 가격 보정 {len(fixed)}종목 {', '.join(fixed[:40])}")
         log(f"{kind}: 보정할 수 없어 제외 {len(excluded)}종목 {', '.join(excluded[:40])}")
+    adjustments = lists.adjustments(pool, history)
+    log(f"adjustments: 52주 안 기준가 변경 {len(adjustments)}건")
     snap = {"schema": SCHEMA, "basis_date": iso(basis), "generated_at": now.astimezone(KST).isoformat(timespec="seconds"),
             "source": SOURCE, "notice": NOTICE, "price_note": PRICE_NOTE,
-            "markets": markets, "lists": combined}
+            "markets": markets, "lists": combined, "adjustments": adjustments}
     check(snap)
     return snap
 
@@ -269,7 +271,7 @@ def build(key, now=None, get=_get, cache=None, log=lambda text: None, **kw):
 
 ITEM = {"code": str, "name": str, "close": int, "change_pct": float, "value_won": int, "turnover_pct": float, "cap_won": int}
 SHAPE = {
-    "": {"schema", "basis_date", "generated_at", "source", "notice", "price_note", "markets", "lists"},
+    "": {"schema", "basis_date", "generated_at", "source", "notice", "price_note", "markets", "lists", "adjustments"},
     "market": {"index", "breadth", "rankings", "leaders", "periods"},
     "index": {"close", "change_pct", "high", "high_date", "drawdown_pct", "rsi14"},
     "breadth": {"up", "flat", "down", "no_trade", "total"},
@@ -311,6 +313,7 @@ def check(snap):
                 raise SnapshotError(f"{m}.{kind} 순서가 이상합니다.")
         lists.check_market(m, data, TOP_N)
     lists.check_lists(snap["lists"])
+    lists.check_adjustments(snap["adjustments"], snap["basis_date"])
 
 
 def read_checked(path):

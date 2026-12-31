@@ -142,6 +142,28 @@ def load_history(dates, fetch, folder=None, min_rows=0, log=lambda text: None, c
 NONE, FIXED, BROKEN = 0, 1, 2     # 조정 없음 / 보정함(화면에 표시) / 보정할 수 없음(제외)
 
 
+def base_change(prev, b):
+    """그날 기준가 / 전일 종가. 조정이 없으면 1.0, 공식 등락률로 설명되지 않는 급변이면 None."""
+    raw = (b.close / prev.close - 1) * 100
+    if b.pct is not None and abs(raw - b.pct) >= ADJUST_GAP and b.pct > -100:
+        ratio = b.close / (1 + b.pct / 100) / prev.close
+        return None if abs(b.pct) > JUMP_PCT or not 1 / MAX_RATIO <= ratio <= MAX_RATIO else ratio
+    return None if abs(raw) > JUMP_PCT else 1.0
+
+
+def adjustments(rows, history):
+    """기준가가 바뀐 날 목록. date부터의 가격과 맞추려면 그 전 가격에 ratio를 곱한다(다른 출처의 일봉을 보정할 때 쓴다)."""
+    out = []
+    for r in rows:
+        bars = history.get(r["code"], [])
+        for prev, b in zip(bars, bars[1:]):
+            ratio = base_change(prev, b)
+            if ratio not in (None, 1.0):
+                out.append({"code": r["code"], "date": f"{b.date[:4]}-{b.date[4:6]}-{b.date[6:]}", "ratio": round(ratio, 6),
+                            "change_pct": round(float(b.pct), 2)})
+    return sorted(out, key=lambda x: (x["code"], x["date"]))
+
+
 def adjust(bars):
     """봉 목록 → (마지막 날 기준으로 맞춘 봉, 상태).
 
@@ -149,15 +171,10 @@ def adjust(bars):
     (분할·병합·무상증자·권리락·분할 재상장) 그 전 가격에 기준가/전일 종가를 곱하고 거래량은 나눈다. 거래대금은 그대로다."""
     factor, factors = 1.0, [1.0] * len(bars)
     for n in range(len(bars) - 1, 0, -1):
-        prev, b = bars[n - 1], bars[n]
-        raw = (b.close / prev.close - 1) * 100
-        if b.pct is not None and abs(raw - b.pct) >= ADJUST_GAP and b.pct > -100:
-            ratio = b.close / (1 + b.pct / 100) / prev.close
-            if abs(b.pct) > JUMP_PCT or not 1 / MAX_RATIO <= ratio <= MAX_RATIO:
-                return bars, BROKEN
-            factor *= ratio
-        elif abs(raw) > JUMP_PCT:         # 공식 등락률로도 설명되지 않는 급변(정리매매, 등락률 없음 등)
+        ratio = base_change(bars[n - 1], bars[n])
+        if ratio is None:                 # 공식 등락률로도 설명되지 않는 급변(정리매매, 등락률 없음 등)
             return bars, BROKEN
+        factor *= ratio
         factors[n - 1] = factor
     if factor == 1.0 and all(f == 1.0 for f in factors):
         return bars, NONE
@@ -372,6 +389,20 @@ def check_lists(lists):
         if type(data["candidates"]) is not int or data["candidates"] < 1 or type(data["excluded_adjust"]) is not int:
             raise ListError(f"lists.{kind} 값 형식이 이상합니다.")
         check_items(kind, data["items"], f"lists.{kind}", data["candidates"])
+
+
+def check_adjustments(items, basis):
+    if not isinstance(items, list) or len(items) > 5000:
+        raise ListError("adjustments 개수가 이상합니다.")
+    for it in items:
+        if (not isinstance(it, dict) or set(it) != {"code", "date", "ratio", "change_pct"}
+                or not isinstance(it["code"], str) or not re.fullmatch(r"[0-9A-Z]{6}", it["code"])
+                or not isinstance(it["date"], str) or not re.fullmatch(r"\d{4}-\d\d-\d\d", it["date"]) or it["date"] > basis
+                or type(it["ratio"]) is not float or not 1 / MAX_RATIO <= it["ratio"] <= MAX_RATIO
+                or type(it["change_pct"]) is not float or not abs(it["change_pct"]) <= JUMP_PCT):
+            raise ListError("adjustments 값이 이상합니다.")
+    if len({(it["code"], it["date"]) for it in items}) != len(items):
+        raise ListError("adjustments에 같은 날이 두 번 있습니다.")
 
 
 def check_market(market, data, top_n):
