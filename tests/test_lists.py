@@ -148,6 +148,38 @@ class ListTest(unittest.TestCase):
         self.assertIsNone(one("aligned", bars([2000 - 3 * n for n in range(80)]))[0])
         self.assertIsNone(one("aligned", bars([1000 + 3 * n for n in range(59)]))[0])
 
+    def ma200(self, diff, n=220):
+        """220봉: 맨 앞 20봉 합과 맨 뒤 20봉 합의 차이가 diff(원). 200일선 합 200,000원 기준이라 diff 100원 = 0.05%."""
+        closes = [1000.0] * n
+        closes[-10] += diff
+        return lists.ma200_dir(bars(closes))
+
+    def test_ma200_dir(self):
+        self.assertEqual(lists.ma200_dir(bars([1000.0 + n for n in range(220)])), "상승")
+        self.assertEqual(lists.ma200_dir(bars([2000.0 - n for n in range(220)])), "하락")
+        self.assertEqual(lists.ma200_dir(bars([1000.0] * 220)), "횡보")
+        # 변화율을 소수 첫째 자리에서 사사오입: ±0.05%는 ±0.1%, ±0.04%는 0.0%
+        self.assertEqual({d: self.ma200(d) for d in (100, -100, 80, -80)}, {100: "상승", -100: "하락", 80: "횡보", -80: "횡보"})
+
+    def test_ma200_dir_none(self):
+        self.assertIsNone(self.ma200(500, n=219))                                    # 봉 219개
+        self.assertIsNone(lists.ma200_dir(bars([1000.0] * 5 + [200.0] * 215, {5: -80.0})))   # 맞추지 못한 급변
+        self.assertEqual(lists.ma200_dir(bars([5000.0] * 5 + [1000.0] * 215, {5: 0.0})), "횡보")  # 220봉 안 분할은 보정
+
+    def test_aligned_has_ma200_dir(self):
+        up = [1000.0 + 3 * n for n in range(260)]
+        self.assertEqual(one("aligned", bars(up))[0]["ma200_dir"], "상승")
+        self.assertIsNone(one("aligned", bars(up[-219:]))[0]["ma200_dir"])
+        raw, official = split_at(up, 50, 0.2)                                       # 220봉 안 분할도 보정해 같은 판정
+        self.assertEqual(one("aligned", bars(raw, official))[0]["ma200_dir"], "상승")
+        for key in ("ref_candle", "drawdown"):
+            self.assertNotIn("ma200_dir", lists.ITEMS[key])
+        item = one("aligned", bars(up))[0]
+        for bad in ("보합", 0, ""):
+            with self.assertRaises(lists.ListError):
+                lists.check_items("aligned", [{**item, "ma200_dir": bad}], "x", 10)
+        lists.check_items("aligned", [item, {**item, "code": "000020", "ma200_dir": None}], "x", 10)
+
     def ref(self, after, **kw):
         s = bars([1000.0] * 30 + [1200.0] + after)
         s[30] = s[30]._replace(open=1010.0, high=1250.0, low=1000.0, volume=kw.get("volume", 5000.0), value=kw.get("value", 5e10))

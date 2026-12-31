@@ -176,7 +176,10 @@ class GuardTest(unittest.TestCase):
                        lambda s: s["markets"]["KOSPI"]["rankings"]["value"].reverse(), lambda s: s["markets"].pop("KOSDAQ"),
                        lambda s: s.update(basis_date="2027-01-05"), lambda s: s.update(price_note=""),
                        lambda s: s["lists"].update(signal={}), lambda s: s["lists"]["aligned"]["items"][0].update(memo="x"),
-                       lambda s: s["lists"]["aligned"]["items"][0].update(group="매수"), lambda s: s["lists"]["drawdown"].update(candidates=0),
+                       lambda s: s["lists"]["aligned"]["items"][0].update(group="매수"),
+                       lambda s: s["lists"]["aligned"]["items"][0].update(ma200_dir="보합"),
+                       lambda s: s["lists"]["aligned"]["items"][0].pop("ma200_dir"),
+                       lambda s: s["lists"]["drawdown"].update(candidates=0),
                        lambda s: s["markets"]["KOSPI"]["periods"]["1w"]["value"].reverse(),
                        lambda s: s["markets"]["KOSPI"]["leaders"][0].update(change_pct=float("nan"))):
             bad = copy.deepcopy(self.snap)
