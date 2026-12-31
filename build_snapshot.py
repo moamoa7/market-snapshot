@@ -51,8 +51,8 @@ SOURCE = {
 }
 NOTICE = ("기준일 정규장 종가이며 실시간 시세가 아닙니다. 다음 영업일 오후에 갱신됩니다. "
           "거래량·거래대금은 한국거래소 거래만 포함합니다. 투자 권유가 아닌 참고 자료입니다.")
-PRICE_NOTE = ("금융위 시세는 수정주가가 아닙니다. 계산 구간에 액면분할·감자처럼 큰 가격 조정이 의심되는 종목은 정배열·기준봉·낙폭·기간 상승에서 빼고, "
-              "권리락처럼 작은 조정이 의심되는 종목은 '가격 조정'으로 표시합니다.")
+PRICE_NOTE = ("금융위 시세는 수정주가가 아니어서, 계산 구간에 액면분할·병합·무상증자·권리락 등이 있으면 공식 등락률로 과거 가격을 맞춰 계산하고 "
+              "'가격 조정'으로 표시합니다. 맞출 수 없는 종목은 정배열·기준봉·낙폭·기간 상승에서 뺍니다. 현금배당은 반영하지 않습니다.")
 
 
 class SnapshotError(RuntimeError):
@@ -254,9 +254,10 @@ def build(key, now=None, get=_get, cache=None, log=lambda text: None, **kw):
     for m in MARKETS:
         mine = [r for r in pool if r["market"] == m]
         markets[m].update(leaders=lists.leaders(mine, history), periods=lists.period_rankings(mine, history, days, TOP_N))
-    combined, excluded = lists.market_lists(pool, history, basis, rsi14)
-    for kind, names in excluded.items():
-        log(f"{kind}: {len(combined[kind]['items'])}종목, 가격 조정 의심 제외 {len(names)}종목 {', '.join(names[:30])}")
+    combined, names = lists.market_lists(pool, history, basis, rsi14)
+    for kind, (fixed, excluded) in names.items():
+        log(f"{kind}: {len(combined[kind]['items'])}종목, 가격 보정 {len(fixed)}종목 {', '.join(fixed[:40])}")
+        log(f"{kind}: 보정할 수 없어 제외 {len(excluded)}종목 {', '.join(excluded[:40])}")
     snap = {"schema": SCHEMA, "basis_date": iso(basis), "generated_at": now.astimezone(KST).isoformat(timespec="seconds"),
             "source": SOURCE, "notice": NOTICE, "price_note": PRICE_NOTE,
             "markets": markets, "lists": combined}

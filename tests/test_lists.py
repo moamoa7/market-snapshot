@@ -18,6 +18,8 @@ def bars(closes, official=None, volume=1000.0, value=1e9):
     for n, (day, c) in enumerate(zip(DAYS[-len(closes):], closes)):
         prev = closes[n - 1] if n else c
         pct = (official or {}).get(n, round((c / prev - 1) * 100, 2))
+        if (official or {}).get(n) is not None:
+            prev = c / (1 + pct / 100)          # 기준가가 바뀐 날은 그날 기준가에서 시작한다
         out.append(Bar(day, prev, max(c, prev), min(c, prev), c, volume, value, pct))
     return out
 
@@ -34,30 +36,68 @@ def one(kind, series, **kw):
     return next((x for x in out[kind]["items"] if x["code"] == r["code"]), None), names[kind]
 
 
-class AdjustTest(unittest.TestCase):
-    def test_levels(self):
-        self.assertEqual(lists.adjust_level(bars([100, 129, 91, 100])), 0)
-        self.assertEqual(lists.adjust_level(bars([1000, 200], {1: 0.0})), 2)       # 5대1 분할
-        self.assertEqual(lists.adjust_level(bars([1000, 5000], {1: 0.0})), 2)      # 감자
-        self.assertEqual(lists.adjust_level(bars([1000, 800], {1: 1.0})), 2)       # 상한가 폭 안의 25% 무상증자
-        self.assertEqual(lists.adjust_level(bars([1000, 960], {1: 0.8})), 1)       # 5% 주식배당
-        self.assertEqual(lists.adjust_level(bars([1000, 960], {1: None})), 0)
-        self.assertEqual(lists.adjust_level(bars([1000, 200], {1: None})), 2)
+def split_at(prices, day, ratio):
+    """day일부터 가격이 ratio배로 바뀐 원시 종가와, 거래소가 발표했을 그날 등락률."""
+    raw = [c / ratio if n < day else c for n, c in enumerate(prices)]
+    return raw, {day: round((prices[day] / prices[day - 1] - 1) * 100, 2)}
 
-    def test_split_is_left_out_and_small_adjustment_is_marked(self):
-        up = [1000 + 10 * n for n in range(100)]
-        split = up[:80] + [c / 5 for c in up[80:]]
-        item, names = one("aligned", bars(split, {80: 0.5}))
-        self.assertEqual((item, names), (None, ["종목"]))
-        self.assertIsNone(one("drawdown", bars(split, {80: 0.5}))[0])
-        small = up[:80] + [c * 0.97 for c in up[80:]]
-        self.assertTrue(one("aligned", bars(small, {80: 0.56}))[0]["adjusted"])
-        self.assertFalse(one("aligned", bars(up))[0]["adjusted"])
+
+class AdjustTest(unittest.TestCase):
+    def check(self, raw, official, state, first=None):
+        got, st = lists.adjust(bars(raw, official))
+        self.assertEqual(st, state)
+        self.assertEqual(got[-1].close, raw[-1])
+        if first is not None:
+            self.assertAlmostEqual(got[0].close, first, delta=first * 0.0005)
+        return got
+
+    def test_real_cases(self):
+        # 2026년 실제 사례: 거래소 기준가로 보정되는지 본다
+        self.check([788000, 179200], {1: 13.71}, lists.FIXED, 157600)       # LS ELECTRIC 5대1 분할
+        self.check([1000, 960], {1: 0.8}, lists.FIXED, 952.4)               # 5% 주식배당
+        self.check([1000, 5000], {1: 0.0}, lists.FIXED, 5000)               # 5대1 병합
+        self.check([100, 129, 91, 100], None, lists.NONE, 100)
+
+    def test_halt_days_before_relisting(self):
+        got = self.check([1000, 1000, 1000, 210], {3: 5.0}, lists.FIXED, 200)
+        self.assertEqual([round(b.close) for b in got], [200, 200, 200, 210])
+
+    def test_unexplained_jump_is_left_out(self):
+        self.check([1000, 200], {1: -80.0}, lists.BROKEN)                   # 공식 등락률도 같은 급변(정리매매)
+        self.check([1000, 200], {1: None}, lists.BROKEN)
+        self.check([1000, 900], {1: 45.0}, lists.BROKEN)
+        self.check([10, 10000], {1: 0.0}, lists.BROKEN)
+        self.check([1000, 960], {1: None}, lists.NONE)
+
+    def test_volume_moves_opposite_and_value_stays(self):
+        got, _ = lists.adjust(bars([1000, 200], {1: 0.0}, volume=10.0, value=7.0))
+        self.assertEqual([(b.volume, b.value) for b in got], [(50.0, 7.0), (10.0, 7.0)])
+
+    def test_two_events_multiply(self):
+        got = self.check([1000, 200, 400], {1: 0.0, 2: 0.0}, lists.FIXED, 400)       # 1대5 분할 뒤 2대1 병합
+        self.assertAlmostEqual(got[1].close, 400)
+
+    def test_lists_match_the_unsplit_series(self):
+        up = [1000.0 + 10 * n for n in range(100)]
+        down = [100000.0 - 300 * n for n in range(200)]
+        for kind, prices in (("aligned", up), ("drawdown", down)):
+            plain = one(kind, bars(prices))[0]
+            raw, official = split_at(prices, 80, 0.2)
+            item, (fixed, excluded) = one(kind, bars(raw, official))
+            self.assertEqual((fixed, excluded, item["adjusted"], plain["adjusted"]), (["종목"], [], True, False))
+            for key in ("kind", "group", "drawdown_pct"):
+                self.assertEqual(item.get(key), plain.get(key))
+            for key in ("dist_ma20_pct", "dist_ma60_pct", "rsi14"):
+                if key in plain:
+                    self.assertAlmostEqual(item[key], plain[key], delta=0.1)
+
+    def test_split_is_not_a_reference_candle(self):
+        raw = bars([1000.0] * 30 + [5000.0] * 3, {30: 0.0}, volume=1e9, value=1e12)
+        self.assertIsNone(one("ref_candle", raw)[0])
 
     def test_old_split_outside_the_window_does_not_matter(self):
         up = [5000.0] * 100 + [1000 + 10 * n for n in range(100)]
         self.assertFalse(one("aligned", bars(up, {100: 0.0}))[0]["adjusted"])
-        self.assertIsNone(one("drawdown", bars(up, {100: 0.0}))[0])
 
     def test_too_many_suspects_stop(self):
         rows = [row(f"{n:05d}0") for n in range(10)]
@@ -77,11 +117,14 @@ class PeriodTest(unittest.TestCase):
         self.assertEqual(out["1w"]["value"][0]["value_won"], 5 * 10 ** 9)
         self.assertEqual(out["1mo"]["value"][0]["value_won"], 20 * 10 ** 9)
 
-    def test_new_listing_and_merge_have_no_period_change(self):
-        for series in (bars([1000.0, 1100, 1200]), bars([1000.0] * 30 + [5000.0] * 3, {30: 0.0})):
-            out = self.rank(series)["1w"]
-            self.assertEqual(out["up"], [])
-            self.assertIsNone(out["value"][0]["period_change_pct"])
+    def test_new_listing_has_no_period_change_and_merge_is_corrected(self):
+        out = self.rank(bars([1000.0, 1100, 1200]))["1w"]
+        self.assertEqual(out["up"], [])
+        self.assertIsNone(out["value"][0]["period_change_pct"])
+        out = self.rank(bars([1000.0] * 30 + [5500.0] * 3, {30: 10.0}))["1w"]
+        self.assertAlmostEqual(out["up"][0]["period_change_pct"], 10.0, delta=0.01)
+        self.assertTrue(out["up"][0]["adjusted"])
+        self.assertEqual(self.rank(bars([1000.0] * 30 + [5000.0] * 3))["1w"]["up"], [])
 
 
 class ListTest(unittest.TestCase):

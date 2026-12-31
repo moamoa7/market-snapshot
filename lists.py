@@ -1,7 +1,7 @@
 """일별 시세를 모아 만드는 2단계 목록: 1주·1개월 순위, 주도주, 정배열, 기준봉, 낙폭.
 
 금융위 시세는 수정주가가 아니다. 액면분할·감자·권리락이 끼면 이동평균·고점·기간 등락률이 틀어지므로
-전일 종가로 계산한 등락률과 거래소가 발표한 등락률을 비교해 찾아낸다(adjust_level).
+거래소가 발표한 등락률로 그날 기준가를 되살려 과거 가격을 맞춘다(adjust).
 상태를 보여 주는 목록일 뿐 저점 판정이나 매수 신호가 아니다.
 """
 import array
@@ -30,8 +30,9 @@ REF_MAS, NEAR_PCT = (3, 5, 8, 10, 20), 2.0
 DEEP_PCT, LOW_RSI, FULL_YEAR = -30.0, 30.0, 240
 
 JUMP_PCT = 30.5              # 가격제한폭(±30%)을 넘는 하루 변화
-ADJUST_BIG, ADJUST_SMALL = 10.0, 0.5    # 직접 계산한 등락률과 공식 등락률의 차이(%p)
-MAX_EXCLUDED = 0.2           # 후보의 이만큼 넘게 빠지면 자료나 가정이 잘못된 것으로 보고 멈춘다
+ADJUST_GAP = 0.5             # 직접 계산한 등락률과 공식 등락률이 이만큼(%p) 다르면 기준가가 바뀐 날로 본다
+MAX_RATIO = 200.0            # 이보다 큰 분할·병합 비율은 자료 오류로 본다
+MAX_ADJUSTED = 0.3           # 후보의 이만큼 넘게 보정·제외되면 자료나 가정이 잘못된 것으로 보고 멈춘다
 
 KINDS = ("aligned", "pre_aligned")
 GROUPS = ("pullback", "trend", "overheat", "broken")
@@ -136,21 +137,32 @@ def load_history(dates, fetch, folder=None, min_rows=0, log=lambda text: None, c
     return history, len(todo)
 
 
-# ---------------------------------------------------------------- 가격 조정(액면분할 등) 찾기
+# ---------------------------------------------------------------- 가격 조정(액면분할 등) 보정
 
-def adjust_level(bars):
-    """0 = 이상 없음, 1 = 작은 조정(권리락 등, 표시만), 2 = 큰 조정(액면분할·감자 의심, 제외).
+NONE, FIXED, BROKEN = 0, 1, 2     # 조정 없음 / 보정함(화면에 표시) / 보정할 수 없음(제외)
 
-    거래소 등락률은 조정된 기준가로 계산되므로, 전일 종가로 계산한 값과 다르면 그날 기준가가 바뀐 것이다."""
-    level = 0
-    for a, b in zip(bars, bars[1:]):
-        raw = (b.close / a.close - 1) * 100
-        gap = 0.0 if b.pct is None else abs(raw - b.pct)
-        if abs(raw) > JUMP_PCT or gap >= ADJUST_BIG:
-            return 2
-        if gap >= ADJUST_SMALL:
-            level = 1
-    return level
+
+def adjust(bars):
+    """봉 목록 → (마지막 날 기준으로 맞춘 봉, 상태).
+
+    거래소 등락률은 그날 기준가로 계산되므로 종가와 등락률에서 기준가를 되살릴 수 있다. 기준가가 전일 종가와 다르면
+    (분할·병합·무상증자·권리락·분할 재상장) 그 전 가격에 기준가/전일 종가를 곱하고 거래량은 나눈다. 거래대금은 그대로다."""
+    factor, factors = 1.0, [1.0] * len(bars)
+    for n in range(len(bars) - 1, 0, -1):
+        prev, b = bars[n - 1], bars[n]
+        raw = (b.close / prev.close - 1) * 100
+        if b.pct is not None and abs(raw - b.pct) >= ADJUST_GAP and b.pct > -100:
+            ratio = b.close / (1 + b.pct / 100) / prev.close
+            if abs(b.pct) > JUMP_PCT or not 1 / MAX_RATIO <= ratio <= MAX_RATIO:
+                return bars, BROKEN
+            factor *= ratio
+        elif abs(raw) > JUMP_PCT:         # 공식 등락률로도 설명되지 않는 급변(정리매매, 등락률 없음 등)
+            return bars, BROKEN
+        factors[n - 1] = factor
+    if factor == 1.0 and all(f == 1.0 for f in factors):
+        return bars, NONE
+    return [b if f == 1.0 else b._replace(open=b.open * f, high=b.high * f, low=b.low * f, close=b.close * f, volume=b.volume / f)
+            for b, f in zip(bars, factors)], FIXED
 
 
 # ---------------------------------------------------------------- 목록
@@ -178,11 +190,11 @@ def period_rankings(rows, history, dates, top_n):
             bars = [b for b in history.get(r["code"], []) if b.date >= window[0]]
             if not bars or bars[-1].date != dates[-1]:
                 continue
-            level = adjust_level(bars)
+            bars, state = adjust(bars)
             whole = bars[0].date == window[0]
             pool.append({**_base(r), "value_won": int(sum(b.value for b in bars if b.date > window[0])),
-                         "period_change_pct": _pct(bars[-1].close, bars[0].close) if whole and level < 2 else None,
-                         "adjusted": level > 0})
+                         "period_change_pct": _pct(bars[-1].close, bars[0].close) if whole and state != BROKEN else None,
+                         "adjusted": state != NONE})
         up = [x for x in pool if (x["period_change_pct"] or 0) > 0]
         out[name] = {"value": sorted(pool, key=lambda x: (-x["value_won"], x["code"]))[:top_n],
                      "up": sorted(up, key=lambda x: (-x["period_change_pct"], -x["value_won"], x["code"]))[:top_n]}
@@ -197,22 +209,26 @@ def leaders(rows, history):
 
 
 def _scan(rows, history, basis, days, make):
-    """후보를 훑어 항목을 만든다. 쓰는 구간(최근 days개)에 큰 가격 조정이 있으면 빼고 센다."""
-    items, excluded = [], []
+    """후보를 훑어 항목을 만든다. 쓰는 구간(최근 days개)의 가격을 보정하고, 보정할 수 없으면 빼고 센다.
+
+    반환: (항목, 보정한 종목 이름, 제외한 종목 이름)"""
+    items, fixed, excluded = [], [], []
     for r in rows:
         bars = history.get(r["code"], [])[-days:]
         if not bars or bars[-1].date != basis:
             continue
-        level = adjust_level(bars)
-        if level == 2:
+        bars, state = adjust(bars)
+        if state == BROKEN:
             excluded.append(r["name"])
             continue
+        if state == FIXED:
+            fixed.append(r["name"])
         item = make(r, bars)
         if item:
-            items.append({**_base(r), "market": r["market"], **item, "adjusted": level == 1})
-    if len(excluded) > len(rows) * MAX_EXCLUDED:
-        raise ListError(f"가격 조정 의심 종목이 너무 많습니다({len(excluded)}/{len(rows)}).")
-    return items, excluded
+            items.append({**_base(r), "market": r["market"], **item, "adjusted": state == FIXED})
+    if len(fixed) + len(excluded) > len(rows) * MAX_ADJUSTED:
+        raise ListError(f"가격 조정 종목이 너무 많습니다({len(fixed) + len(excluded)}/{len(rows)}).")
+    return items, fixed, excluded
 
 
 def classify_aligned(close, ma5, support, ma20):
@@ -271,7 +287,7 @@ def _ref(r, bars):
             tags.append(f"{n}일선 근접")
     avg = sum(x.volume for x in bars[i - REF_AVG:i]) / REF_AVG
     return {"status": status, "ref_date": f"{b.date[:4]}-{b.date[4:6]}-{b.date[6:]}", "days_ago": len(bars) - 1 - i,
-            "ref_count": len(hits), "ref_high": int(b.high), "ref_low": int(b.low), "ref_close": int(b.close),
+            "ref_count": len(hits), "ref_high": round(b.high), "ref_low": round(b.low), "ref_close": round(b.close),
             "ref_change_pct": _pct(b.close, bars[i - 1].close), "ref_value_won": int(b.value),
             "vol_multiple": round(b.volume / avg, 1), "vs_ref_close_pct": _pct(close, b.close), "ma_tags": tags}
 
@@ -292,7 +308,7 @@ def _drawdown(rsi14):
 
 
 def market_lists(rows, history, basis, rsi14):
-    """두 시장을 합친 목록 3개. rows는 순위 대상(보통주·거래 있음)만 받는다. 반환: (목록, 제외한 종목 이름)."""
+    """두 시장을 합친 목록 3개. rows는 순위 대상(보통주·거래 있음)만 받는다. 반환: (목록, {종류: (보정, 제외) 종목 이름})."""
     by_value = sorted(rows, key=lambda r: (-r["value"], r["code"]))
     by_cap = sorted(rows, key=lambda r: (-r["cap"], r["code"]))[:CAP_TOP]
     no_reit = [r for r in by_value if not _REIT.search(r["name"])]
@@ -302,11 +318,11 @@ def market_lists(rows, history, basis, rsi14):
              lambda x: (KINDS.index(x["kind"]), GROUPS.index(x["group"]), x["_near"], x["code"])),
             ("ref_candle", no_reit[:VALUE_TOP], REF_WINDOW + REF_AVG, _ref, lambda x: (x["days_ago"], -x["ref_value_won"], x["code"])),
             ("drawdown", by_cap, HISTORY_DAYS, _drawdown(rsi14), lambda x: (x["drawdown_pct"], x["rsi14"], x["code"]))):
-        items, names[kind] = _scan(pool, history, basis, days, make)
+        items, *names[kind] = _scan(pool, history, basis, days, make)
         items.sort(key=order)
         for x in items:
             x.pop("_near", None)
-        out[kind] = {"candidates": len(pool), "excluded_adjust": len(names[kind]), "items": items}
+        out[kind] = {"candidates": len(pool), "excluded_adjust": len(names[kind][1]), "items": items}
     return out, names
 
 
