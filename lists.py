@@ -7,6 +7,7 @@
 import array
 import collections
 import concurrent.futures
+import decimal
 import gzip
 import json
 import math
@@ -28,6 +29,8 @@ OVERHEAT_PCT, PULLBACK_PCT = 10.0, 2.0
 REF_WINDOW, REF_AVG, REF_PCT, REF_VALUE, REF_MULTIPLE = 20, 20, 15.0, 50_000_000_000, 5.0
 REF_MAS, NEAR_PCT = (3, 5, 8, 10, 20), 2.0
 DEEP_PCT, LOW_RSI, FULL_YEAR = -30.0, 30.0, 240
+MA200, MA200_LAG = 200, 20   # 200일선과 20거래일 전 200일선을 비교한다(stock-analyzer aligned_ma200과 같은 기준)
+MA200_DIRS = ("상승", "하락", "횡보")
 
 JUMP_PCT = 30.5              # 가격제한폭(±30%)을 넘는 하루 변화
 ADJUST_GAP = 0.5             # 직접 계산한 등락률과 공식 등락률이 이만큼(%p) 다르면 기준가가 바뀐 날로 본다
@@ -279,6 +282,25 @@ def _aligned(r, bars):
             "dist_ma60_pct": _pct(close, ma60), "_near": near}
 
 
+def ma200_dir(bars):
+    """완성 봉(마지막이 기준일) → 200일선 방향 '상승'/'하락'/'횡보', 판단할 수 없으면 None.
+
+    최근 220봉을 adjust로 보정해 지금 200일선과 20거래일 전 200일선을 비교한다. 변화율(%)을 소수 첫째 자리에서
+    사사오입(ROUND_HALF_UP)해 0.0이면 횡보다. 봉이 모자라거나 보정할 수 없는 급변이 있으면 None."""
+    bars = bars[-(MA200 + MA200_LAG):]
+    if len(bars) < MA200 + MA200_LAG:
+        return None
+    bars, state = adjust(bars)
+    if state == BROKEN:
+        return None
+    closes = [decimal.Decimal(repr(b.close)) for b in bars]
+    now, before = sum(closes[-MA200:]), sum(closes[:MA200])      # 길이가 같아 합의 비가 곧 평균의 비다
+    if before <= 0:
+        return None
+    pct = ((now / before - 1) * 100).quantize(decimal.Decimal("0.1"), rounding=decimal.ROUND_HALF_UP)
+    return "횡보" if pct == 0 else "상승" if pct > 0 else "하락"
+
+
 def _is_ref(bars, i):
     if i < REF_AVG:
         return False
@@ -339,6 +361,8 @@ def market_lists(rows, history, basis, rsi14):
         items.sort(key=order)
         for x in items:
             x.pop("_near", None)
+            if kind == "aligned":
+                x["ma200_dir"] = ma200_dir(history.get(x["code"], []))
         out[kind] = {"candidates": len(pool), "excluded_adjust": len(names[kind][1]), "items": items}
     return out, names
 
@@ -350,7 +374,8 @@ _COMMON = {**_BASE, "market": str, "adjusted": bool}
 ITEMS = {
     "leaders": _BASE,
     "period": {**_BASE, "period_change_pct": (float, type(None)), "adjusted": bool},
-    "aligned": {**_COMMON, "kind": str, "group": str, "dist_ma5_pct": float, "dist_ma20_pct": float, "dist_ma60_pct": float},
+    "aligned": {**_COMMON, "kind": str, "group": str, "dist_ma5_pct": float, "dist_ma20_pct": float, "dist_ma60_pct": float,
+                "ma200_dir": (str, type(None))},
     "ref_candle": {**_COMMON, "status": str, "ref_date": str, "days_ago": int, "ref_count": int, "ref_high": int, "ref_low": int,
                    "ref_close": int, "ref_change_pct": float, "ref_value_won": int, "vol_multiple": float,
                    "vs_ref_close_pct": float, "ma_tags": list},
@@ -371,7 +396,7 @@ def check_items(kind, items, where, limit):
                 raise ListError(f"{where} 값 형식이 이상합니다.")
         if it["close"] <= 0 or not re.fullmatch(r"[0-9A-Z]{6}", it["code"]) or it.get("market", "KOSPI") not in ("KOSPI", "KOSDAQ"):
             raise ListError(f"{where} 값 형식이 이상합니다.")
-        if (kind == "aligned" and not (it["kind"] in KINDS and it["group"] in GROUPS)
+        if (kind == "aligned" and not (it["kind"] in KINDS and it["group"] in GROUPS and it["ma200_dir"] in MA200_DIRS + (None,))
                 or kind == "ref_candle" and not (it["status"] in STATUSES and 0 <= it["days_ago"] < REF_WINDOW
                                                  and all(isinstance(t, str) and _TAG.fullmatch(t) for t in it["ma_tags"]))
                 or kind == "drawdown" and not (-100 < it["drawdown_pct"] <= 0 and 0 <= it["rsi14"] <= 100)):
