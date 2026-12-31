@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>국내 시장 스냅샷</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#e9edf3;color:#0f172a;line-height:1.5;word-break:keep-all}
+main{max-width:720px;margin:auto;padding:16px}section{background:#fff;border-radius:14px;padding:14px;margin-bottom:12px}
+h1{font-size:18px;margin:0 0 4px}.m{color:#475569;font-size:13px}nav{display:flex;gap:6px;margin-bottom:8px}
+button{flex:1;padding:9px 4px;border:1px solid #cbd5e1;border-radius:10px;background:#fff;font-size:14px;color:inherit}
+button[aria-pressed=true]{background:#0f172a;color:#fff}table{width:100%;border-collapse:collapse;font-size:14px}
+td{padding:8px 4px;border-top:1px solid #e2e8f0;vertical-align:top}td.r{text-align:right;white-space:nowrap}.up{color:#dc2626}.down{color:#2563eb}
+</style></head><body><main>
+<section><h1>국내 시장 스냅샷</h1><div id="basis" class="m">불러오는 중...</div><div id="notice" class="m"></div></section>
+<section><nav id="markets"></nav><div id="state"></div></section>
+<section><nav id="kinds"></nav><table><tbody id="rows"></tbody></table></section>
+<section class="m"><div id="source"></div><div id="links"></div></section>
+</main><script>
+const $=id=>document.getElementById(id),M={KOSPI:"코스피",KOSDAQ:"코스닥"},K={value:"거래대금",up:"상승",turnover:"회전율"};
+let D,m="KOSPI",k="value";
+const pct=v=>v==null?"-":(v>0?"+":"")+v.toFixed(2)+"%",cls=v=>v>0?"up":v<0?"down":"";
+const won=v=>{const e=Math.round(v/1e8);return e>=1e4?Math.floor(e/1e4).toLocaleString()+"조 "+(e%1e4).toLocaleString()+"억":e.toLocaleString()+"억"};
+const el=(t,text,c)=>{const e=document.createElement(t);e.textContent=text;if(c)e.className=c;return e};
+function nav(id,map,cur,set){$(id).replaceChildren(...Object.entries(map).map(([key,label])=>{const b=el("button",label);b.setAttribute("aria-pressed",key===cur);b.onclick=()=>{set(key);draw()};return b}))}
+function draw(){
+  nav("markets",M,m,v=>m=v);nav("kinds",K,k,v=>k=v);
+  const {index:i,breadth:b,rankings:r}=D.markets[m];
+  const head=el("div",`${M[m]} ${i.close.toLocaleString()} `);head.append(el("span",pct(i.change_pct),cls(i.change_pct)));
+  $("state").replaceChildren(head,el("div",`52주 고점 대비 ${i.drawdown_pct.toFixed(1)}% · RSI ${i.rsi14.toFixed(1)}`,"m"),
+    el("div",`상승 ${b.up} · 보합 ${b.flat} · 하락 ${b.down} (거래 없음 ${b.no_trade})`,"m"));
+  $("rows").replaceChildren(...r[k].map((x,n)=>{const tr=el("tr","");const name=el("td","");
+    name.append(el("div",x.name),el("div",`거래대금 ${won(x.value_won)} · 회전율 ${x.turnover_pct.toFixed(2)}%`,"m"));
+    const v=el("td","","r");v.append(el("div",x.close.toLocaleString()+"원"),el("div",pct(x.change_pct),cls(x.change_pct)));
+    tr.append(el("td",n+1,"m"),name,v);return tr}));
+}
+fetch("latest.json",{cache:"no-cache"}).then(r=>{if(!r.ok)throw 0;return r.json()}).then(d=>{D=d;
+  $("basis").textContent=`${d.basis_date} 종가 기준 · 만든 시각 ${d.generated_at.slice(0,16).replace("T"," ")}`;$("notice").textContent=d.notice;
+  $("source").textContent=d.source.attribution;
+  $("links").replaceChildren(...d.source.datasets.map(s=>{const p=el("div",""),a=el("a",s.name);a.href=s.url;p.append(a);return p}));draw();
+}).catch(()=>{$("basis").textContent="자료를 불러오지 못했습니다. 잠시 뒤 다시 열어 주세요."});
+</script></body></html>

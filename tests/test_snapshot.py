@@ -1,0 +1,198 @@
+"""네트워크 없이 합성 응답으로 확인한다."""
+import contextlib
+import copy
+import datetime
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.parse
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [ROOT, os.path.join(ROOT, "client")]
+import build_snapshot as bs  # noqa: E402
+import public_snapshot as ps  # noqa: E402
+
+NOW = datetime.datetime(2027, 1, 4, 14, 7, tzinfo=bs.KST)
+KEY = "abc+/=SECRETKEY=="
+
+
+def dates(n, last=datetime.date(2026, 12, 30)):
+    out = []
+    while len(out) < n:
+        if last.weekday() < 5:
+            out.append(last.strftime("%Y%m%d"))
+        last -= datetime.timedelta(days=1)
+    return out[::-1]
+
+
+def stock(i, market, **kw):
+    return {"basDt": "20261230", "srtnCd": f"{i:05d}0", "itmsNm": f"종목{i}", "mrktCtg": market, "clpr": "1000", "vs": "1",
+            "fltRt": str(round((i % 60 - 29) / 2, 2)), "trqu": str(1000 + i), "trPrc": str(10 ** 9 + i * 10 ** 6),
+            "lstgStCnt": "100000", "mrktTotAmt": "5000000000", **kw}
+
+
+def stocks():
+    rows = [stock(i, "KOSPI") for i in range(800)] + [stock(i, "KOSDAQ") for i in range(1000, 2300)]
+    rows += [stock(3000, "KOSPI", srtnCd="A000995", itmsNm="가우", trPrc=str(10 ** 15)),
+             stock(3001, "KOSPI", itmsNm="나스팩1호", trPrc=str(10 ** 15)),
+             stock(3002, "KOSPI", srtnCd="A777770", itmsNm="1등", trPrc=str(10 ** 14), fltRt="29.9"),
+             stock(3003, "KOSPI", itmsNm="정지", trqu="0", trPrc="0", fltRt="0"), stock(3004, "KONEX", trPrc=str(10 ** 15))]
+    return rows
+
+
+class Api:
+    """주소를 읽어 합성 응답을 주는 가짜 포털."""
+
+    def __init__(self, rows=None, stock_from="20261230", wrap=True):
+        self.rows, self.stock_from, self.wrap, self.urls = stocks() if rows is None else rows, stock_from, wrap, []
+
+    def __call__(self, url):
+        self.urls.append(url)
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+        assert q["serviceKey"] == KEY
+        if "getStockMarketIndex" in url:
+            days = [d for d in dates(300) if d >= q["beginBasDt"]]
+            rows = [{"idxNm": q["idxNm"], "basDt": d, "clpr": 5000 + n % 7, "hipr": 9000 if n == 100 else 5010, "fltRt": -1.16}
+                    for n, d in enumerate(days)]
+        else:
+            rows = [{**r, "basDt": q["basDt"]} for r in self.rows] if q["basDt"] <= self.stock_from else []
+        size, page = int(q["numOfRows"]), int(q["pageNo"])
+        body = {"header": {"resultCode": "00", "resultMsg": "NORMAL SERVICE."},
+                "body": {"totalCount": len(rows), "items": {"item": rows[(page - 1) * size:page * size]}}}
+        return json.dumps({"response": body} if self.wrap else body)
+
+
+class BuildTest(unittest.TestCase):
+    def setUp(self):
+        self.api = Api()
+        self.snap = bs.build(KEY, NOW, self.api, wait=0)
+
+    def test_rankings(self):
+        k = self.snap["markets"]["KOSPI"]["rankings"]
+        self.assertEqual(k["value"][0], {"code": "777770", "name": "1등", "close": 1000, "change_pct": 29.9, "value_won": 10 ** 14,
+                                         "turnover_pct": 4.0, "cap_won": 5 * 10 ** 9})
+        names = {x["name"] for kind in k.values() for x in kind}
+        self.assertFalse(names & {"가우", "나스팩1호", "정지", "종목3004"})
+        self.assertEqual([len(k[x]) for x in bs.KINDS], [50, 50, 50])
+        self.assertTrue(all(x["change_pct"] > 0 for x in k["up"]))
+
+    def test_breadth_and_index(self):
+        m = self.snap["markets"]["KOSPI"]
+        b = m["breadth"]
+        self.assertEqual((b["total"], b["no_trade"]), (804, 1))
+        self.assertEqual(b["up"] + b["flat"] + b["down"], 803)
+        self.assertEqual(m["index"]["high"], 9000)
+        self.assertEqual(m["index"]["drawdown_pct"], round((m["index"]["close"] / 9000 - 1) * 100, 1))
+
+    def test_basis_and_attribution(self):
+        self.assertEqual(self.snap["basis_date"], "2026-12-30")
+        self.assertIn("공공누리 제1유형(출처표시)", self.snap["source"]["attribution"])
+        self.assertIn("실시간 시세가 아닙니다", self.snap["notice"])
+        self.assertLess(len(json.dumps(self.snap, ensure_ascii=False).encode()), 200_000)
+        self.assertNotIn("SECRET", json.dumps(self.snap))
+
+    def test_only_government_api_is_called(self):
+        self.assertTrue(all(u.startswith("https://apis.data.go.kr/1160100/") for u in self.api.urls))
+        self.assertLess(len(self.api.urls), 10)
+
+    def test_stock_later_than_index_steps_back(self):
+        self.assertEqual(bs.build(KEY, NOW, Api(stock_from="20261229"), wait=0)["basis_date"], "2026-12-29")
+
+    def test_unwrapped_answer_and_encoded_key(self):
+        self.assertEqual(bs.build(urllib.parse.quote(KEY, safe=""), NOW, Api(wrap=False), wait=0), self.snap)
+
+    def test_partial_market_stops(self):
+        with self.assertRaisesRegex(bs.SnapshotError, "KOSDAQ 종목이"):
+            bs.build(KEY, NOW, Api(stocks()[:1200]), wait=0)
+
+    def test_rsi(self):
+        self.assertEqual(bs.rsi14(list(range(20))), 100.0)
+        self.assertIsNone(bs.rsi14([1] * 10))
+        self.assertAlmostEqual(bs.rsi14([10, 11] * 20), 50, delta=5)
+
+
+class GuardTest(unittest.TestCase):
+    def setUp(self):
+        self.snap = bs.build(KEY, NOW, Api(), wait=0)
+
+    def test_extra_or_broken_fields_stop(self):
+        item = lambda s: s["markets"]["KOSPI"]["rankings"]["value"][0]
+        for change in (lambda s: s.update(account="1"), lambda s: item(s).update(signal=1), lambda s: item(s).update(close="1000"),
+                       lambda s: s["markets"]["KOSPI"]["breadth"].update(up=1), lambda s: s["source"].update(attribution=""),
+                       lambda s: s["markets"]["KOSPI"]["rankings"]["value"].reverse(), lambda s: s["markets"].pop("KOSDAQ"),
+                       lambda s: s.update(basis_date="2027-01-05")):
+            bad = copy.deepcopy(self.snap)
+            change(bad)
+            with self.assertRaises(bs.SnapshotError):
+                bs.check(bad)
+
+    def test_key_never_leaks(self):
+        def fail(exc):
+            def get(url):
+                raise exc(url)
+            return get
+        answers = (fail(lambda u: ValueError(u)), fail(lambda u: urllib.error.HTTPError(u, 403, u, {}, None)),
+                   lambda u: f"<x><returnAuthMsg>SERVICE_KEY_IS_NOT_REGISTERED_ERROR</returnAuthMsg><q>{u}</q></x>",
+                   lambda u: json.dumps({"header": {"resultCode": u, "resultMsg": u}}), lambda u: "[]")
+        for get in answers:
+            out = io.StringIO()
+            real = bs.build
+            with mock.patch.dict(os.environ, {"DATA_GO_KR_KEY": KEY}), contextlib.redirect_stderr(out), contextlib.redirect_stdout(out), \
+                    mock.patch.object(bs, "build", lambda key: real(key, NOW, get, wait=0)):
+                self.assertEqual(bs.main(["--out", os.devnull]), 1)
+            self.assertNotIn("SECRET", out.getvalue())
+            self.assertIn("배포하지 않음", out.getvalue())
+        self.assertRegex(out.getvalue(), "응답 형식 오류")
+
+    def test_failure_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"DATA_GO_KR_KEY": ""}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            path = os.path.join(d, "x.json")
+            self.assertEqual(bs.main(["--out", path]), 1)
+            self.assertFalse(os.path.exists(path))
+
+    def test_workflow_is_locked_down(self):
+        with open(os.path.join(ROOT, ".github/workflows/publish.yml"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn("pull_request", text)
+        self.assertEqual(text.count("secrets."), 1)
+        self.assertTrue(all(re.search(r"@[0-9a-f]{40} ", line) for line in text.splitlines() if "uses:" in line))
+
+
+class ClientTest(unittest.TestCase):
+    def setUp(self):
+        ps._CACHE.clear()
+        ps._CACHE.update(at=None, data=None)
+
+    def test_cache_then_stale_then_none(self):
+        now, calls = [0], []
+
+        def ok(url):
+            calls.append(url)
+            return {"basis_date": "2026-12-30"}
+
+        def bad(url):
+            raise OSError
+
+        self.assertEqual(ps.load_snapshot("u", bad, lambda: 0), (None, "none"))
+        ps._CACHE["at"] = None
+        self.assertEqual(ps.load_snapshot("u", ok, lambda: now[0])[1], "fresh")
+        now[0] = 599
+        ps.load_snapshot("u", ok, lambda: now[0])
+        self.assertEqual(len(calls), 1)
+        now[0] = 700
+        self.assertEqual(ps.load_snapshot("u", bad, lambda: now[0]), ({"basis_date": "2026-12-30"}, "stale"))
+
+    def test_https_only(self):
+        with self.assertRaises(ValueError):
+            ps._read("http://example.com/latest.json")
+
+
+if __name__ == "__main__":
+    unittest.main()
